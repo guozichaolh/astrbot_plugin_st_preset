@@ -6,7 +6,7 @@
 
 [简体中文](README.md) | [English](README_EN.md)
 
-For AstrBot (v3.4.21+ / v4.x) · Current version 2.3.1
+For AstrBot (v3.4.21+ / v4.x) · Current version 2.3.2
 
 </div>
 

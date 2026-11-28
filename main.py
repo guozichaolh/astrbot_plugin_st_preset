@@ -140,7 +140,7 @@ def _resolve_data_dir() -> Path:
     "astrbot_plugin_st_preset",
     "guozichaolh",
     "无缝迁移 SillyTavern (酒馆) .json 预设并与 AstrBot 原生人格非破坏性融合",
-    "2.3.1",
+    "2.3.2",
 )
 class STPresetPlugin(Star):
     """AstrBot plugin for SillyTavern preset migration and non-destructive persona fusion."""

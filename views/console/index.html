@@ -639,14 +639,70 @@ function esc(s) {
 
 const BRIDGE = window.AstrBotPluginView || null;
 let _bridgeReadyPromise = null;
+let _connDiagnosed = false;
+
+function showConnBanner(html) {
+  let el = document.getElementById('connBanner');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'connBanner';
+    el.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:9999;' +
+      'background:#b91c1c;color:#fff;padding:10px 14px;font-size:13px;line-height:1.6;' +
+      'box-shadow:0 2px 8px rgba(0,0,0,.35);white-space:pre-wrap;';
+    document.body.appendChild(el);
+  }
+  el.innerHTML = html;
+  el.style.display = 'block';
+}
+
+function diagnoseConn(errText) {
+  if (_connDiagnosed) return;
+  _connDiagnosed = true;
+  const ver = '2.3.2';
+  let hint;
+  if (!BRIDGE) {
+    hint = '此页面未检测到 AstrBot 仪表盘桥接。请从仪表盘内打开：\n' +
+      'AstrBot WebUI → 插件 → 本插件详情 → 「预设控制台」。\n' +
+      '若在仪表盘内仍看到此提示，说明服务器插件版本过旧或未重载——请更新插件到 ' + ver +
+      ' 并重载插件后强制刷新页面（Ctrl+F5）。';
+  } else if (errText && errText.includes('桥接未就绪')) {
+    hint = '与仪表盘的桥接握手超时。请：1) 确认服务器插件版本为 ' + ver +
+      '（仪表盘插件页可看版本号；GitHub 更新失败时用 Release zip 上传安装）；\n' +
+      '2) 重载插件；3) 强制刷新页面（Ctrl+F5）。';
+  } else {
+    hint = '接口调用失败：' + errText + '\n若持续出现：1) 确认服务器插件版本为 ' + ver +
+      '；2) 重载插件；3) QQ 内发送 /stpreset status 对照状态。';
+  }
+  showConnBanner('⚠️ 控制台连接诊断\n' + hint);
+}
+
 function bridgeReady() {
   if (!_bridgeReadyPromise) {
-    _bridgeReadyPromise = (BRIDGE && typeof BRIDGE.ready === 'function')
-      ? BRIDGE.ready().catch(() => {})
-      : Promise.resolve();
+    if (!BRIDGE || typeof BRIDGE.ready !== 'function') {
+      _bridgeReadyPromise = Promise.reject(new Error('桥接未就绪：宿主 Bridge 不存在'));
+      setTimeout(() => diagnoseConn('桥接未就绪'), 300);
+      return _bridgeReadyPromise;
+    }
+    _bridgeReadyPromise = Promise.race([
+      BRIDGE.ready().then((c) => {
+        _connDiagnosed = true; // 握手成功，隐藏诊断
+        const el = document.getElementById('connBanner');
+        if (el) el.style.display = 'none';
+        return c;
+      }).catch((e) => {
+        diagnoseConn(String(e && e.message || e));
+        throw e;
+      }),
+      new Promise((_, rej) => setTimeout(
+        () => rej(new Error('桥接未就绪：等待仪表盘握手超时')), 6000)),
+    ]).catch((e) => {
+      diagnoseConn(String(e && e.message || e));
+      throw e;
+    });
   }
   return _bridgeReadyPromise;
 }
+
 async function api(path, opts = {}) {
   if (BRIDGE) {
     // 宿主要求先就绪（注入鉴权上下文），否则 apiGet/apiPost 会失败
@@ -684,7 +740,10 @@ async function api(path, opts = {}) {
     let result;
     if (method === 'GET' && !body) result = await BRIDGE.apiGet(ep);
     else result = await BRIDGE.apiPost(ep, body || {});
-    if (result && result.error) throw new Error(result.error);
+    if (result && result.error) {
+      diagnoseConn(String(result.error));
+      throw new Error(result.error);
+    }
     return result;
   }
   const headers = Object.assign({ 'Content-Type': 'application/json' }, opts.headers || {});

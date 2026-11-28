@@ -25,6 +25,24 @@ _DEFAULT_BYPASS_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 
+# astrbot_plugin_private_companion (CompanionV2) 在其 provider 适配器中保留的
+# custom_extra_body 键——出现任一键会让该插件启动校验失败
+#（ValueError: custom provider parameters cannot override V2 routing, tools or output limits）
+COMPANION_RESERVED_EXTRA_KEYS = frozenset({
+    "model", "messages", "tools", "functions", "function_call", "tool_choice",
+    "stream", "stream_options", "max_tokens", "max_completion_tokens",
+    "max_output_tokens", "n", "response_format", "extra_body",
+})
+
+
+def filter_companion_reserved_keys(keys):
+    """返回 (allowed, reserved) 两组键：allowed 可安全写入 custom_extra_body。"""
+    allowed, reserved = [], []
+    for k in keys or []:
+        (reserved if str(k) in COMPANION_RESERVED_EXTRA_KEYS else allowed).append(str(k))
+    return allowed, reserved
+
+
 @dataclass
 class SessionConfig:
     """Per-session (unified_msg_origin) enablement and preset binding."""

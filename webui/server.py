@@ -82,7 +82,7 @@ class WebUIController:
             1 for k, v in cards_raw.items() if k.startswith("session::") and isinstance(v, dict)
         )
         return {
-            "version": "2.2.1",
+            "version": "2.3.0",
             "preset_count": len(index),
             "session_count": len(sessions),
             "active_session_count": active_sessions,

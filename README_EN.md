@@ -6,7 +6,7 @@
 
 [简体中文](README.md) | [English](README_EN.md)
 
-For AstrBot (v3.4.21+ / v4.x) · Current version 2.2.1
+For AstrBot (v3.4.21+ / v4.x) · Current version 2.3.0
 
 </div>
 
@@ -25,72 +25,29 @@ TTS plugins.
 Offline compile tests pass (**21/21**) against multiple real community presets
 (no preset files are shipped in this repository).
 
-## 🖥 WebUI Console (added in 2.2.0)
+## 🖥 Console (embedded in the AstrBot dashboard — one click away)
 
-The plugin ships an embedded async WebUI console (built on AstrBot's native `aiohttp`, zero CDN dependencies) at `http://127.0.0.1:6186` by default — preset CRUD, per-entry toggle editing, three-segment preview, session/card management, cleaner & regex sandbox, runtime config and sampling-param apply/restore. Manage via `/stpreset webui`.
+After installing the plugin, open **AstrBot WebUI → Plugins → this plugin's detail →
+"预设控制台" (Preset Console)** — no separate port, no token, no firewall changes:
+authentication rides on your dashboard login session.
 
-> When binding to a non-loopback address (e.g. `0.0.0.0`) without `webui_token`, the plugin auto-generates a random token and prints it to the AstrBot log. Set your own `webui_token` or enable `webui_allow_no_token` to override.
+- Presets: list / upload / delete / **per-entry enable toggles** (written back to a
+  user-side copy of the preset)
+- **Three-segment compile preview** (pre_persona / post_persona / post_history +
+  @D depth injection list)
+- Session bindings & character cards, cleaner & regex sandbox playground
+- Runtime config editing, one-click sampling-param apply/restore into the provider's
+  `custom_extra_body`
 
-## ✨ Features
+`/stpreset webui` in any chat shows the entry status.
 
-### 1. Preset compiler (`core/compiler.py`)
-- **Order resolution**: prefers `character_id == 100001` in `prompt_order`, falls back to
-  `100000` or the first valid ordering; keeps `enabled: true` entries only
-- **Two-pass macro engine**: pass 1 strips `{{// comments}}` and `<<<|catgodml|>>>` control
-  markup while collecting `{{setvar}}` sequentially (nested braces supported); pass 2 expands
-  `{{getvar}}`, `{{random}}` (both `::` and `,` syntaxes), `{{pick}}`, `{{roll}}`, `{{char}}`,
-  `{{user}}`, `{{lastUserMessage}}`, `{{time}}/{{date}}/{{weekday}}` and more
-- **Three-segment anchor slicing**: splits at `charDescription` and `chatHistory` markers into
-  `pre_persona` / `post_persona` / `post_history`
-- **@D depth injection**: entries with `injection_position=1` are inserted into history
-  counting from the end by `injection_depth` (kept out of the three segments)
-- **Preset regex scripts**: executes the promptOnly semantics of `extensions.regex_scripts` —
-  interactive-input wrapping, history summary compression, sensitive-word breaking,
-  chain-of-thought hiding from the AI all work; JS→Python regex
-  differences converted automatically (variable-length lookbehinds use the `regex` module),
-  with a processed-content hash guard ensuring idempotency
-- **Sampling extraction**: temperature/top_p etc. can be written to the provider's
-  `custom_extra_body` with one command
-- **Security isolation**: reads only the pure find/replace strings and numeric sampling
-  fields; `SPreset` / `tavern_helper` / `xiaobai_ext` / `LogUpload` JS, HTML and telemetry
-  payloads are completely ignored and never executed
+### Standalone port service (optional, off by default)
 
-### 2. Request injection (`main.py`)
-- `on_llm_request` at low priority (-100, runs late): wraps as
-  `[pre_persona, native system_prompt, post_persona]` non-destructively and appends
-  `post_history` right after the latest user input (max Gemini adherence)
-- A bound character card (JSON/PNG) occupies the `charDescription` anchor automatically
-- Optional **synthetic-function anti-truncation transport** (off by default): auto-bypasses
-  when foreign tools or a locked `tool_choice` are detected; unwrapping only ever consumes
-  this plugin's own virtual tool `st_preset_emit_response`
-
-### 3. Response cleaning & history denoising (`core/cleaner.py`)
-- `on_llm_response` at high priority (+100, runs first): strips
-  `<thinking>/<think>/<think_nya>/<report_nya>/<Interleaving>/<disclaimer>/<Reference_Example>/<summary>/<options>/<comment>/<small>/<SUOT>`
-  (including truncated unclosed tags; `<Interleaving>` intelligently distinguishes
-  prose-interleaved from pure-reasoning blocks) and unwraps `<game>` — downstream TTS/render
-  plugins only ever see clean prose
-- Truncated-empty fallback; **conversation history keeps the raw output**
-- History denoising works on a strict `deepcopy` — persisted history is never mutated in place
-
-### 4. Session isolation & background bypass (`core/guard.py`)
-- Per-`unified_msg_origin` toggles and preset bindings, persisted
-- Auto-bypasses summarization / memory extraction / MVU variable updates / structured JSON
-  background requests — no RP prompt injection into utility tasks
-
-### Remote access (server deployments)
-
-The panel listens on `127.0.0.1` only by default, so a browser on your own machine cannot
-reach it on a remote server. Two options:
-
-1. **Public access**: set `webui_host` to `0.0.0.0` in the plugin config and reload the
-   plugin → open the port in your cloud firewall/security group (default 6186) → open
-   `http://SERVER_IP:6186`. When binding a non-loopback address without a token, a random
-   token is generated and printed to the AstrBot log (set a fixed `webui_token` instead).
-2. **SSH tunnel (safer, no port exposed)**: `ssh -L 6186:127.0.0.1:6186 user@server`, then
-   open `http://127.0.0.1:6186` locally.
-
-`/stpreset webui` in any chat shows the runtime status; the token is displayed to admins only.
+To access the console outside the dashboard, enable `webui_enabled` in the plugin config;
+the service then listens on `127.0.0.1:6186` (set `webui_host` to `0.0.0.0` for public
+access — a random token is auto-generated and printed to the log when binding a
+non-loopback address without `webui_token`; remember to open the port in your cloud
+firewall). `/stpreset webui` shows the runtime status.
 
 ## 📦 Install
 

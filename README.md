@@ -6,7 +6,7 @@
 
 [简体中文](README.md) | [English](README_EN.md)
 
-适用于 AstrBot（v3.4.21+ / v4.x）· 当前版本 2.2.1
+适用于 AstrBot（v3.4.21+ / v4.x）· 当前版本 2.3.0
 
 </div>
 
@@ -54,6 +54,77 @@
 2. **SSH 隧道（更安全，无需放行端口）**：`ssh -L 6186:127.0.0.1:6186 用户@服务器`，然后本地打开 `http://127.0.0.1:6186`。
 
 QQ 会话内 `/stpreset webui` 可随时查看运行状态；口令仅对管理员显示。
+
+## 📦 安装
+
+- **从仓库安装（推荐）**：WebUI → 插件 → 从仓库安装 → `https://github.com/guozichaolh/astrbot_plugin_st_preset`
+- **ZIP 上传**：下载 Release 附件 zip → WebUI → 从 ZIP 安装
+
+首次加载自动安装 `regex` 依赖（requirements.txt；未装时自动降级为标准库正则，个别变长断言脚本失效并在 `/stpreset info` 中提示）。
+
+## 🚀 指令
+
+```
+/stpreset list                    查看预设库
+/stpreset use <名称>              本会话绑定并启用
+/stpreset toggle [on|off]         开关切换
+/stpreset status                  当前会话状态
+/stpreset info [名称]             条目/采样参数/正则诊断
+/stpreset reload                  重扫预设目录
+/stpreset import [链接]           导入预设（发链接，或发指令后直接发 JSON 文件）
+/stpreset card                    发送角色卡(JSON/PNG)绑定本会话；/stpreset cardoff 清除
+/stpreset params [apply|restore]  采样参数查看/写入提供商(管理员)/恢复(管理员)
+```
+
+> 别名：`/preset`、`/预设`、`/tavern` 等价于 `/stpreset`。
+
+## 🧪 离线测试
+
+```bash
+python -X utf8 tests/test_compiler.py     # 架构套件（11 项）
+python -X utf8 tests/test_merged.py       # 合并特性套件（10 项，用 ../testdata 真实预设）
+python -m unittest discover -s tests -v   # 全量
+```
+
+## 📁 目录结构
+
+```
+astrbot_plugin_st_preset/
+├── metadata.yaml / _conf_schema.json / requirements.txt
+├── main.py              # Star 入口：on_llm_request(-100)、on_llm_response(+100)、/stpreset 指令组
+├── presets/             # 本地预设目录（不随仓库分发；.gitkeep 占位）
+├── core/
+│   ├── compiler.py      #   预设编译：两遍宏引擎、三段切片、@D 注入、正则/采样挂载
+│   ├── regexes.py       #   预设正则脚本引擎（JS→Python 转换、哈希幂等由 main 编排）
+│   ├── cleaner.py       #   展示清洗 + 内存历史去噪（深拷贝）
+│   ├── guard.py         #   会话状态管理、后台放行、工具冲突检测
+│   └── store.py         #   JSON 存储（哈希/卡片/绑定）
+└── tests/               #   离线单测（架构套件 + 合并特性套件）
+```
+
+## 📄 免责声明
+
+本项目仅提供提示词编排能力，**不包含、不分发任何 SillyTavern 预设或角色卡**；
+文中提及的预设名称仅用于说明兼容性，其版权归各自作者所有。请自行获取并使用合法获得的预设，
+遵守所接入模型服务商的服务条款与当地法律法规。
+## 🖥 控制台（仪表盘内嵌，点开即用）
+
+安装插件后，打开 **AstrBot WebUI → 插件 → 本插件详情 → 「预设控制台」**，点开即用：
+
+- 无需独立端口、无需口令、无需放行防火墙——随仪表盘登录会话自动鉴权
+- 预设管理：列表 / 上传 / 删除 / **逐条目启用开关**（写回用户预设副本）
+- **三段编译预览**（pre_persona / post_persona / post_history + @D 注入清单）
+- 会话绑定与角色卡管理、清洗器 & 正则沙箱试跑
+- 运行时配置编辑、采样参数一键写入/恢复提供商 `custom_extra_body`
+
+QQ 会话内 `/stpreset webui` 查看入口状态。
+
+### 独立端口服务（可选，默认关闭）
+
+如需脱离仪表盘独立访问，可在插件配置开启 `webui_enabled`，服务将监听
+`127.0.0.1:6186`（`webui_host` 改为 `0.0.0.0` 可公网访问，绑定非回环地址且未设
+`webui_token` 时自动生成随机口令并打印在日志；云服务器记得放行端口）。QQ 内
+`/stpreset webui` 查看运行状态。
 
 ## 📦 安装
 

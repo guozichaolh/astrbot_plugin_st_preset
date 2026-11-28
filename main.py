@@ -94,6 +94,8 @@ except ImportError:  # pragma: no cover - offline unit test fallback
         filter.EventMessageType = _DummyEventMessageType()  # type: ignore[attr-defined]
 
 
+PLUGIN_NAME = "astrbot_plugin_st_preset"
+
 _SYNTHETIC_TOOL_SCHEMA: dict[str, Any] = {
     "type": "function",
     "function": {
@@ -138,7 +140,7 @@ def _resolve_data_dir() -> Path:
     "astrbot_plugin_st_preset",
     "guozichaolh",
     "无缝迁移 SillyTavern (酒馆) .json 预设并与 AstrBot 原生人格非破坏性融合",
-    "2.2.1",
+    "2.3.0",
 )
 class STPresetPlugin(Star):
     """AstrBot plugin for SillyTavern preset migration and non-destructive persona fusion."""
@@ -177,8 +179,13 @@ class STPresetPlugin(Star):
         self._webui_server: WebUIServer | None = None
 
     async def initialize(self) -> None:
-        """AstrBot 异步初始化钩子：按配置启动插件独立 WebUI 服务。"""
-        if not bool(self.config.get("webui_enabled", True)):
+        """AstrBot 异步初始化钩子。
+
+        仪表盘插件页面 Web API 始终注册（主入口：AstrBot WebUI → 插件 → 预设控制台）；
+        独立端口 WebUI 服务为可选项（webui_enabled，默认关闭）。
+        """
+        self._register_dashboard_apis()
+        if not bool(self.config.get("webui_enabled", False)):
             return
         host = str(self.config.get("webui_host", "127.0.0.1") or "127.0.0.1").strip()
         try:
@@ -798,6 +805,131 @@ class STPresetPlugin(Star):
             f"- 历史去噪：{'开启' if self.config.get('enable_history_denoise', True) else '关闭'}\n"
             f"- 响应清洗：{'开启' if self.config.get('enable_response_clean', True) else '关闭'}\n"
             f"- 合成函数防截断：{synthetic_flag}"
+        )
+
+    def _register_dashboard_apis(self) -> None:
+        """向 AstrBot 仪表盘注册插件页面 Web API。
+
+        用户在 AstrBot WebUI 插件详情页点击「预设控制台」直达（点开即用，
+        随仪表盘登录鉴权）；前端经 Bridge（window.AstrBotPluginView）调用。
+        离线/旧版宿主缺 register_web_api 时静默跳过。
+        """
+        reg = getattr(self.context, "register_web_api", None)
+        if not callable(reg):
+            return
+        try:
+            from .webui.server import APIError, WebUIController
+        except Exception as exc:
+            logger.warning(f"[st_preset] 仪表盘 Web API 注册跳过：{exc}")
+            return
+        c = WebUIController(self)
+        prefix = "/" + PLUGIN_NAME
+
+        def _reg(route: str, methods: list, fn, desc: str) -> None:
+            try:
+                reg(f"{prefix}/{route}", fn, methods, desc)
+            except Exception as exc:
+                logger.warning(f"[st_preset] 注册 Web API 失败 {route}: {exc}")
+
+        async def _payload() -> dict:
+            try:
+                from astrbot.api.web import request as _rq
+
+                return await _rq.json(default={})
+            except Exception:
+                return {}
+
+        def _guarded(fn):
+            async def wrapper():
+                try:
+                    result = fn()
+                    if hasattr(result, "__await__"):
+                        result = await result
+                    return result
+                except APIError as exc:
+                    return {"error": exc.message}
+                except Exception as exc:
+                    logger.error(f"[st_preset] dashboard api error: {exc}", exc_info=True)
+                    return {"error": f"服务器内部错误：{exc}"}
+
+            return wrapper
+
+        _reg("overview", ["GET"], _guarded(lambda: c.get_overview()), "控制台概览")
+        _reg("config", ["GET"], _guarded(lambda: c.get_config()), "读取配置")
+
+        async def _save_config():
+            return c.update_config(await _payload())
+        _reg("config/save", ["POST"], _guarded(_save_config), "保存配置")
+
+        _reg("presets", ["GET"], _guarded(lambda: c.list_presets()), "预设列表")
+
+        async def _reload():
+            return c.reload_presets()
+        _reg("presets/reload", ["POST"], _guarded(_reload), "重扫预设目录")
+
+        async def _upload_preset():
+            p = await _payload()
+            return c.upload_preset(str(p.get("filename") or ""), str(p.get("content") or ""))
+        _reg("presets/upload", ["POST"], _guarded(_upload_preset), "上传预设")
+
+        async def _preset_detail():
+            p = await _payload()
+            return c.get_preset_detail(str(p.get("name") or ""))
+        _reg("presets/detail", ["POST"], _guarded(_preset_detail), "预设详情")
+
+        async def _preset_delete():
+            p = await _payload()
+            return c.delete_preset(str(p.get("name") or ""))
+        _reg("presets/delete", ["POST"], _guarded(_preset_delete), "删除预设")
+
+        async def _toggle_entry():
+            p = await _payload()
+            return c.toggle_preset_entry(
+                str(p.get("name") or ""),
+                str(p.get("identifier") or ""),
+                bool(p.get("enabled", False)),
+            )
+        _reg("presets/toggle-entry", ["POST"], _guarded(_toggle_entry), "条目开关")
+
+        async def _preview():
+            p = await _payload()
+            return c.preview_preset(str(p.get("name") or ""), p)
+        _reg("presets/preview", ["POST"], _guarded(_preview), "编译预览")
+
+        _reg("sessions", ["GET"], _guarded(lambda: c.list_sessions()), "会话列表")
+
+        async def _session_save():
+            return c.upsert_session(await _payload())
+        _reg("sessions/save", ["POST"], _guarded(_session_save), "保存会话绑定")
+
+        async def _session_delete():
+            p = await _payload()
+            return c.delete_session(str(p.get("umo") or ""))
+        _reg("sessions/delete", ["POST"], _guarded(_session_delete), "删除会话绑定")
+
+        async def _card_upload():
+            return c.upload_card(await _payload())
+        _reg("cards/upload", ["POST"], _guarded(_card_upload), "上传角色卡")
+
+        async def _card_delete():
+            p = await _payload()
+            return c.delete_card(str(p.get("umo") or ""))
+        _reg("cards/delete", ["POST"], _guarded(_card_delete), "删除角色卡")
+
+        async def _test_cleaner():
+            return c.test_cleaner(await _payload())
+        _reg("tools/test-cleaner", ["POST"], _guarded(_test_cleaner), "清洗沙箱")
+
+        async def _params_apply():
+            return c.apply_params(await _payload())
+        _reg("params/apply", ["POST"], _guarded(_params_apply), "写入采样参数")
+
+        async def _params_restore():
+            return c.restore_params(await _payload())
+        _reg("params/restore", ["POST"], _guarded(_params_restore), "恢复采样参数")
+
+        logger.info(
+            "[st_preset] 仪表盘插件页面已就绪：AstrBot WebUI → 插件 → 预设控制台"
         )
 
     @stpreset.command("webui")

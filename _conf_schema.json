@@ -1,9 +1,9 @@
 {
   "webui_enabled": {
-    "description": "启用插件可视化 WebUI",
+    "description": "独立端口 WebUI 服务（可选）",
     "type": "bool",
-    "hint": "开启后将随插件启动独立的可视化管理后台，支持预设上传、条目开关编辑、会话与角色卡管理、编译预览与正则/清洗测试。",
-    "default": true
+    "hint": "默认关闭。主入口是 AstrBot 仪表盘内的「预设控制台」页面（插件详情页点击进入，随仪表盘登录鉴权）；此开关仅用于在独立端口（默认 127.0.0.1:6186）额外开放独立服务。",
+    "default": false
   },
   "webui_host": {
     "description": "WebUI 监听地址",
@@ -82,11 +82,5 @@
     "type": "list",
     "hint": "若请求提示词包含这些关键词（不区分大小写），将视为后台静默任务直接放行，不注入 RP 预设。",
     "default": []
-  },
-  "webui_allow_no_token": {
-    "description": "允许 WebUI 无口令暴露（危险）",
-    "type": "bool",
-    "hint": "仅当明确知晓风险时开启：非回环绑定 + 空口令 + 此开关 = 任何能访问该端口的人都可修改预设/会话/采样参数。默认关闭（自动生成随机口令并打印在日志）。",
-    "default": false
   }
 }

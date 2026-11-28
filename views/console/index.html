@@ -604,7 +604,7 @@
   <div class="modal-backdrop" id="authModal">
     <div class="card modal">
       <div style="font-size:17px;font-weight:700;margin-bottom:6px;">🔐 需要访问口令</div>
-      <div style="font-size:12px;color:var(--text-muted);margin-bottom:14px;">管理员已开启 webui_token 保护，请输入口令解锁控制台。</div>
+      <div id="authModalHint" style="font-size:12px;color:var(--text-muted);margin-bottom:14px;">管理员已开启 webui_token 保护，请输入口令解锁控制台。</div>
       <div class="field"><input class="input" type="password" id="authTokenInput" placeholder="输入 WebUI Token..." /></div>
       <button class="btn btn-primary" style="width:100%;justify-content:center;" onclick="submitToken()">解锁进入</button>
     </div>
@@ -638,6 +638,9 @@ function esc(s) {
 }
 
 const BRIDGE = window.AstrBotPluginView || null;
+const PLUGIN_DIR_NAME = 'astrbot_plugin_st_preset';
+let _transport = 'bridge';            // bridge（经仪表盘转发）| direct（同源直连 + Key）
+let _bridgeEverWorked = false;
 let _bridgeReadyPromise = null;
 let _connDiagnosed = false;
 
@@ -647,7 +650,7 @@ function showConnBanner(html) {
     el = document.createElement('div');
     el.id = 'connBanner';
     el.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:9999;' +
-      'background:#b91c1c;color:#fff;padding:10px 14px;font-size:13px;line-height:1.6;' +
+      'background:#b45309;color:#fff;padding:10px 14px;font-size:13px;line-height:1.6;' +
       'box-shadow:0 2px 8px rgba(0,0,0,.35);white-space:pre-wrap;';
     document.body.appendChild(el);
   }
@@ -655,20 +658,34 @@ function showConnBanner(html) {
   el.style.display = 'block';
 }
 
+function hideConnBanner() {
+  const el = document.getElementById('connBanner');
+  if (el) el.style.display = 'none';
+}
+
+function openKeyModal() {
+  const hint = document.getElementById('authModalHint');
+  if (hint) {
+    hint.textContent = '仪表盘桥接不可用，已切换为直连模式：请粘贴 AstrBot OpenAPI Key' +
+      '（abk_ 开头，需含 plugin 权限；在 AstrBot WebUI 设置中创建），一次填写长期生效。';
+  }
+  const modal = document.getElementById('authModal');
+  if (modal) modal.classList.add('open');
+}
+
 function diagnoseConn(errText) {
   if (_connDiagnosed) return;
   _connDiagnosed = true;
-  const ver = '2.3.2';
+  const ver = '2.3.3';
   let hint;
   if (!BRIDGE) {
-    hint = '此页面未检测到 AstrBot 仪表盘桥接。请从仪表盘内打开：\n' +
-      'AstrBot WebUI → 插件 → 本插件详情 → 「预设控制台」。\n' +
-      '若在仪表盘内仍看到此提示，说明服务器插件版本过旧或未重载——请更新插件到 ' + ver +
-      ' 并重载插件后强制刷新页面（Ctrl+F5）。';
-  } else if (errText && errText.includes('桥接未就绪')) {
-    hint = '与仪表盘的桥接握手超时。请：1) 确认服务器插件版本为 ' + ver +
-      '（仪表盘插件页可看版本号；GitHub 更新失败时用 Release zip 上传安装）；\n' +
-      '2) 重载插件；3) 强制刷新页面（Ctrl+F5）。';
+    hint = '此页面未检测到仪表盘桥接。已自动切换直连模式：\n' +
+      '按弹窗提示填写 AstrBot OpenAPI Key（abk_ 开头）即可正常使用。\n' +
+      '若弹窗未出现，刷新页面（Ctrl+F5）。';
+  } else if (_transport === 'direct') {
+    hint = '仪表盘桥接不可用，已自动切换直连模式（需 OpenAPI Key）。\n' +
+      '按弹窗提示填写 abk_ 开头的 Key 即可。若仍有问题：\n' +
+      '1) 确认服务器插件版本为 ' + ver + '；2) 重载插件；3) 刷新页面（Ctrl+F5）。';
   } else {
     hint = '接口调用失败：' + errText + '\n若持续出现：1) 确认服务器插件版本为 ' + ver +
       '；2) 重载插件；3) QQ 内发送 /stpreset status 对照状态。';
@@ -679,23 +696,22 @@ function diagnoseConn(errText) {
 function bridgeReady() {
   if (!_bridgeReadyPromise) {
     if (!BRIDGE || typeof BRIDGE.ready !== 'function') {
-      _bridgeReadyPromise = Promise.reject(new Error('桥接未就绪：宿主 Bridge 不存在'));
-      setTimeout(() => diagnoseConn('桥接未就绪'), 300);
+      _transport = 'direct';
+      _bridgeReadyPromise = Promise.reject(new Error('宿主 Bridge 不存在'));
       return _bridgeReadyPromise;
     }
     _bridgeReadyPromise = Promise.race([
       BRIDGE.ready().then((c) => {
-        _connDiagnosed = true; // 握手成功，隐藏诊断
-        const el = document.getElementById('connBanner');
-        if (el) el.style.display = 'none';
+        _bridgeEverWorked = true;
+        hideConnBanner();
         return c;
-      }).catch((e) => {
-        diagnoseConn(String(e && e.message || e));
-        throw e;
       }),
       new Promise((_, rej) => setTimeout(
-        () => rej(new Error('桥接未就绪：等待仪表盘握手超时')), 6000)),
+        () => rej(new Error('桥接握手超时')), 3500)),
     ]).catch((e) => {
+      // 握手失败/超时：降级直连（需 OpenAPI Key），不再等待
+      _transport = 'direct';
+      _connDiagnosed = false;
       diagnoseConn(String(e && e.message || e));
       throw e;
     });
@@ -703,16 +719,54 @@ function bridgeReady() {
   return _bridgeReadyPromise;
 }
 
+async function directApi(ep, method, body) {
+  const headers = { 'Content-Type': 'application/json' };
+  if (state.token) headers['Authorization'] = 'Bearer ' + state.token;
+  const res = await fetch(
+    '/api/v1/plugins/extensions/' + PLUGIN_DIR_NAME + '/' + ep,
+    {
+      method,
+      headers,
+      body: (method === 'GET' || body === null || body === undefined)
+        ? undefined
+        : JSON.stringify(body),
+    },
+  );
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 401 || res.status === 403) {
+    state.token = '';
+    localStorage.removeItem('st_preset_token');
+    openKeyModal();
+    throw new Error('直连鉴权失败：请在弹窗中填写 OpenAPI Key（abk_ 开头）');
+  }
+  if (data && data.error) throw new Error(data.error);
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  return data;
+}
+
 async function api(path, opts = {}) {
   if (BRIDGE) {
-    // 宿主要求先就绪（注入鉴权上下文），否则 apiGet/apiPost 会失败
-    await bridgeReady();
-    // 仪表盘内嵌模式：经宿主 Bridge 调用插件 Web API（使用当前登录会话，无需口令）
     let ep = path.replace(/^\/api\//, '');
     const method = (opts.method || 'GET').toUpperCase();
     let body = null;
     if (opts.body) { try { body = JSON.parse(opts.body); } catch (e) { body = null; } }
-    if (ep === 'auth/status') return { auth_required: false, authenticated: true };
+    if (ep === 'auth/status') {
+      if (_transport === 'direct') {
+        return { auth_required: true, authenticated: !!state.token };
+      }
+      return { auth_required: false, authenticated: true };
+    }
+    if (_transport === 'bridge') {
+      try {
+        await bridgeReady();
+      } catch (e) {
+        _transport = 'direct';
+      }
+    }
+    if (_transport === 'direct') {
+      return await directApi(ep, method, body);
+    }
+    // Bridge 转发模式
     if (method === 'DELETE') {
       const mDel = ep.match(/^(presets|sessions|cards)\/(.+)$/);
       if (mDel) {
@@ -738,12 +792,19 @@ async function api(path, opts = {}) {
       body = { name: decodeURIComponent(mDetail[1]) };
     }
     let result;
-    if (method === 'GET' && !body) result = await BRIDGE.apiGet(ep);
-    else result = await BRIDGE.apiPost(ep, body || {});
-    if (result && result.error) {
-      diagnoseConn(String(result.error));
-      throw new Error(result.error);
+    try {
+      if (method === 'GET' && !body) result = await BRIDGE.apiGet(ep);
+      else result = await BRIDGE.apiPost(ep, body || {});
+    } catch (e) {
+      if (!_bridgeEverWorked && method === 'GET') {
+        // 桥接从未成功过：安全的 GET 降级直连重试
+        _transport = 'direct';
+        return await directApi(ep, method, body);
+      }
+      throw new Error((e && e.message) || '桥接调用失败');
     }
+    _bridgeEverWorked = true;
+    if (result && result.error) throw new Error(result.error);
     return result;
   }
   const headers = Object.assign({ 'Content-Type': 'application/json' }, opts.headers || {});

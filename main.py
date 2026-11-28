@@ -140,7 +140,7 @@ def _resolve_data_dir() -> Path:
     "astrbot_plugin_st_preset",
     "guozichaolh",
     "无缝迁移 SillyTavern (酒馆) .json 预设并与 AstrBot 原生人格非破坏性融合",
-    "2.3.4",
+    "2.3.5",
 )
 class STPresetPlugin(Star):
     """AstrBot plugin for SillyTavern preset migration and non-destructive persona fusion."""
@@ -861,7 +861,7 @@ class STPresetPlugin(Star):
             return c.update_config(await _payload())
         _reg("config/save", ["POST"], _guarded(_save_config), "保存配置")
 
-        _reg("presets", ["GET"], _guarded(lambda: c.list_presets()), "预设列表")
+        _reg("presets", ["GET"], _guarded(lambda: {"presets": c.list_presets()}), "预设列表")
 
         async def _reload():
             return c.reload_presets()
@@ -896,7 +896,7 @@ class STPresetPlugin(Star):
             return c.preview_preset(str(p.get("name") or ""), p)
         _reg("presets/preview", ["POST"], _guarded(_preview), "编译预览")
 
-        _reg("sessions", ["GET"], _guarded(lambda: c.list_sessions()), "会话列表")
+        _reg("sessions", ["GET"], _guarded(lambda: {"sessions": c.list_sessions()}), "会话列表")
 
         async def _session_save():
             return c.upsert_session(await _payload())

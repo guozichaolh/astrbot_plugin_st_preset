@@ -6,7 +6,7 @@
 
 [简体中文](README.md) | [English](README_EN.md)
 
-For AstrBot (v3.4.21+ / v4.x) · Current version v2.1.0
+For AstrBot (v3.4.21+ / v4.x) · Current version 2.2.1
 
 </div>
 
@@ -22,10 +22,10 @@ TTS plugins.
 > community authors' work and remain their property. Obtain the `.json` presets yourself and
 > import them via `/stpreset import` (or drop them into the server's `presets/` directory).
 
-Offline compile tests pass (**21/21**) against three real presets:
-**Kemini Dramatron v3.1**, **Meowssiah 2.1.7**, **Ny-Gemini 1.4.5**.
+Offline compile tests pass (**21/21**) against multiple real community presets
+(no preset files are shipped in this repository).
 
-## 🖥 WebUI Console (new in v2.2.0)
+## 🖥 WebUI Console (added in 2.2.0)
 
 The plugin ships an embedded async WebUI console (built on AstrBot's native `aiohttp`, zero CDN dependencies) at `http://127.0.0.1:6186` by default — preset CRUD, per-entry toggle editing, three-segment preview, session/card management, cleaner & regex sandbox, runtime config and sampling-param apply/restore. Manage via `/stpreset webui`.
 
@@ -45,8 +45,8 @@ The plugin ships an embedded async WebUI console (built on AstrBot's native `aio
 - **@D depth injection**: entries with `injection_position=1` are inserted into history
   counting from the end by `injection_depth` (kept out of the three segments)
 - **Preset regex scripts**: executes the promptOnly semantics of `extensions.regex_scripts` —
-  `<interactive_input>` wrapping (Kemini), history summary compression, word-breaking
-  jailbreak (Ny), chain-of-thought hiding from the AI (Meowssiah) all work; JS→Python regex
+  interactive-input wrapping, history summary compression, sensitive-word breaking,
+  chain-of-thought hiding from the AI all work; JS→Python regex
   differences converted automatically (variable-length lookbehinds use the `regex` module),
   with a processed-content hash guard ensuring idempotency
 - **Sampling extraction**: temperature/top_p etc. can be written to the provider's
@@ -77,6 +77,20 @@ The plugin ships an embedded async WebUI console (built on AstrBot's native `aio
 - Per-`unified_msg_origin` toggles and preset bindings, persisted
 - Auto-bypasses summarization / memory extraction / MVU variable updates / structured JSON
   background requests — no RP prompt injection into utility tasks
+
+### Remote access (server deployments)
+
+The panel listens on `127.0.0.1` only by default, so a browser on your own machine cannot
+reach it on a remote server. Two options:
+
+1. **Public access**: set `webui_host` to `0.0.0.0` in the plugin config and reload the
+   plugin → open the port in your cloud firewall/security group (default 6186) → open
+   `http://SERVER_IP:6186`. When binding a non-loopback address without a token, a random
+   token is generated and printed to the AstrBot log (set a fixed `webui_token` instead).
+2. **SSH tunnel (safer, no port exposed)**: `ssh -L 6186:127.0.0.1:6186 user@server`, then
+   open `http://127.0.0.1:6186` locally.
+
+`/stpreset webui` in any chat shows the runtime status; the token is displayed to admins only.
 
 ## 📦 Install
 

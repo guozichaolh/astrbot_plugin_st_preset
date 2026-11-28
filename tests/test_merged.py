@@ -1,4 +1,4 @@
-"""Merged-feature integration tests (v2.1.0).
+"""Merged-feature integration tests (2.1.0+).
 
 Covers: real-preset compilation with regex_scripts mounted, sampling extraction,
 depth injections, hash-guard idempotency primitives, prompt regex application
@@ -27,12 +27,35 @@ from astrbot_plugin_st_preset.core.regexes import (  # noqa: E402
 )
 from astrbot_plugin_st_preset.main import STPresetPlugin  # noqa: E402
 
-TESTDATA = os.path.abspath(os.path.join(PLUGIN_ROOT, "..", "testdata"))
-REAL_PRESETS = [
-    "Kemini_Dramatron_v3.1.json",
-    "Meowssiah-2.1.7.json",
-    "Ny-Gemini-1.4.5.json",
-]
+TESTDATA = os.path.abspath(
+    os.environ.get("ST_TEST_PRESETS_DIR", os.path.join(PLUGIN_ROOT, "..", "testdata"))
+)
+
+
+def _discover_local_presets() -> list[str]:
+    """目录中发现本地样本预设（仓库不含预设文件；缺失时相关用例自动跳过）。"""
+    if not os.path.isdir(TESTDATA):
+        return []
+    return [
+        os.path.join(TESTDATA, fn)
+        for fn in sorted(os.listdir(TESTDATA))
+        if fn.endswith(".json")
+    ]
+
+
+def _find_preset_with(predicate) -> str | None:
+    """按特征查找本地样本（如含 interactive_input 包裹正则的预设）。"""
+    import json as _json
+
+    for path in _discover_local_presets():
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = _json.load(f)
+        except Exception:
+            continue
+        if predicate(data):
+            return path
+    return None
 
 
 def _msg_hash(role: str, content: str) -> str:
@@ -46,31 +69,28 @@ class TestRealPresetsMerged(unittest.TestCase):
 
     def test_compile_with_regex_and_sampling(self):
         compiler = PresetCompiler()
-        for fname in REAL_PRESETS:
-            path = os.path.join(TESTDATA, fname)
-            if not os.path.exists(path):
-                self.skipTest(f"testdata 不存在: {fname}")
+        paths = _discover_local_presets()
+        if not paths:
+            self.skipTest("本地样本预设不存在（ST_TEST_PRESETS_DIR）")
+        for path in paths:
             t = compiler.load_file(path)
             out = t.render(char_name="雪", user_name="测", last_user_message="你好")
-            self.assertTrue(t.enabled_count > 0, fname)
+            self.assertTrue(t.enabled_count > 0, path)
             # 三段总体非空
             self.assertTrue(
                 (out.pre_persona + out.post_persona + out.post_history).strip(),
-                fname,
+                path,
             )
             # 正则脚本挂载且全部可编译（regex 模块在位时）
             if t.regex_engine is not None:
-                self.assertEqual(len(t.regex_diagnostics), 0, fname)
+                self.assertEqual(len(t.regex_diagnostics), 0, path)
             # 采样参数提取
-            self.assertGreater(len(t.sampling), 0, fname)
+            self.assertGreater(len(t.sampling), 0, path)
 
     def test_regex_scripts_never_leak_js(self):
         """正则引擎只消费 find/replace 纯字符串；产物中不得出现 JS 源码特征。"""
         compiler = PresetCompiler()
-        for fname in REAL_PRESETS:
-            path = os.path.join(TESTDATA, fname)
-            if not os.path.exists(path):
-                continue
+        for path in _discover_local_presets():
             t = compiler.load_file(path)
             out = t.render(char_name="雪", user_name="测", last_user_message="hi")
             combined = out.pre_persona + out.post_persona + out.post_history
@@ -78,17 +98,28 @@ class TestRealPresetsMerged(unittest.TestCase):
             self.assertNotIn("require(", combined)
 
 
-class TestKeminiInteractiveInput(unittest.TestCase):
-    """Kemini 的 <interactive_input> 包裹正则必须生效且幂等可控。"""
+class TestInteractiveInputWrap(unittest.TestCase):
+    """<interactive_input> 包裹正则（placement=1 全文包裹）必须生效且幂等可控。"""
 
     def setUp(self):
-        path = os.path.join(TESTDATA, "Kemini_Dramatron_v3.1.json")
-        if not os.path.exists(path):
-            self.skipTest("testdata 不存在")
+        def _has_wrap(data) -> bool:
+            scripts = (data.get("extensions") or {}).get("regex_scripts") or []
+            for sc in scripts:
+                if (
+                    isinstance(sc, dict)
+                    and 1 in (sc.get("placement") or [])
+                    and "<interactive_input>" in str(sc.get("replaceString") or "")
+                ):
+                    return True
+            return False
+
+        path = _find_preset_with(_has_wrap)
+        if path is None:
+            self.skipTest("本地样本中无 interactive_input 包裹类预设")
         self.template = PresetCompiler().load_file(path)
         self.engine = self.template.regex_engine
         self.assertIsNotNone(self.engine)
-        self.assertTrue(self.engine.compiled, "Kemini 无可用正则脚本")
+        self.assertTrue(self.engine.compiled, "该预设无可用正则脚本")
 
     def test_prompt_wrapped_once(self):
         raw = "陪我去看书吧"

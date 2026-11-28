@@ -38,7 +38,7 @@
   "default_preset": {
     "description": "默认预设名称",
     "type": "string",
-    "hint": "presets/ 目录下的预设文件名（可省略 .json 后缀），例如 Meowssiah-2.1.7。",
+    "hint": "presets/ 目录下的预设文件名（可省略 .json 后缀），导入或放置预设后可通过 /stpreset list 查看。",
     "default": ""
   },
   "default_char_name": {

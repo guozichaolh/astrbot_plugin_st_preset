@@ -6,7 +6,7 @@
 
 [简体中文](README.md) | [English](README_EN.md)
 
-适用于 AstrBot（v3.4.21+ / v4.x）· 当前版本 v2.1.0
+适用于 AstrBot（v3.4.21+ / v4.x）· 当前版本 2.2.1
 
 </div>
 
@@ -19,8 +19,7 @@
 > ⚠️ 本仓库**不分发任何预设或角色卡文件**——预设是社区作者的成果，版权归各自作者所有。
 > 请自行获取 `.json` 预设后用 `/stpreset import` 导入（或放入服务器 `presets/` 目录）。
 
-已用 **Kemini Dramatron v3.1**、**Meowssiah / 小猫之神 2.1.7**、**Ny-Gemini 1.4.5**
-三份真实预设完成离线编译测试（21 项用例全通过）。
+已用多份社区真实预设完成离线编译测试（21 项用例全通过；仓库不分发任何预设样本）。
 
 ## ✨ 核心特性
 
@@ -29,7 +28,7 @@
 - **两遍宏求值**：第一遍剔除 `{{//}}` 注释、`<<<|catgodml|>>>` 控制宏并顺序收集 `{{setvar}}`（支持嵌套花括号）；第二遍展开 `{{getvar}}`、`{{random}}`（兼容 `::` 与 `,` 双语法）、`{{pick}}`、`{{roll}}`、`{{char}}`、`{{user}}`、`{{lastUserMessage}}`、`{{time}}/{{date}}/{{weekday}}` 等运行时宏
 - **三段式锚点切片**：以 `charDescription` 与 `chatHistory` 为界切为 `pre_persona` / `post_persona` / `post_history`
 - **@D 深度注入**：`injection_position=1` 条目按 `injection_depth` 从聊天末尾倒数插入历史（不混入三段切片）
-- **预设自带正则脚本**：执行 `extensions.regex_scripts` 的 promptOnly 语义——`<interactive_input>` 包裹（Kemini）、历史摘要压缩、断词越狱（Ny）、思维链对 AI 隐藏（小猫之神）全部生效；JS→Python 正则差异自动转换（变长 lookbehind 依赖 `regex` 模块），已处理内容哈希守卫保证幂等
+- **预设自带正则脚本**：执行 `extensions.regex_scripts` 的 promptOnly 语义——交互输入包裹、历史摘要压缩、敏感词断词、思维链对 AI 隐藏等全部生效；JS→Python 正则差异自动转换（变长 lookbehind 依赖 `regex` 模块），已处理内容哈希守卫保证幂等
 - **采样参数提取**：温度/top_p 等可一键写入提供商 `custom_extra_body`
 - **安全隔离**：只读 `regex_scripts` 纯字符串与数值采样字段，**彻底忽略且绝不执行** `SPreset`/`tavern_helper`/`xiaobai_ext`/`LogUpload` 的任何 JS/HTML/上报逻辑
 
@@ -46,6 +45,15 @@
 ### 4. 会话隔离与后台放行（`core/guard.py`）
 - 按 `unified_msg_origin` 群聊/私聊独立开关与绑定，状态持久化
 - 自动放行总结/记忆提取/MVU 变量更新/结构化 JSON 等后台静默请求，不注入 RP 破限词
+
+### 远程访问（服务器部署）
+
+面板默认只监听 `127.0.0.1`（本机回环），服务器部署时浏览器无法直接打开，两种方式：
+
+1. **公网直连**：插件配置 `webui_host` 改为 `0.0.0.0` 并重载插件 → 云服务器防火墙/安全组放行 `webui_port`（默认 6186）→ 浏览器打开 `http://服务器IP:6186`。绑定非回环地址且未设口令时会自动生成随机口令并打印在 AstrBot 日志（建议同时在配置里固定 `webui_token`）。
+2. **SSH 隧道（更安全，无需放行端口）**：`ssh -L 6186:127.0.0.1:6186 用户@服务器`，然后本地打开 `http://127.0.0.1:6186`。
+
+QQ 会话内 `/stpreset webui` 可随时查看运行状态；口令仅对管理员显示。
 
 ## 📦 安装
 
@@ -99,7 +107,7 @@ astrbot_plugin_st_preset/
 本项目仅提供提示词编排能力，**不包含、不分发任何 SillyTavern 预设或角色卡**；
 文中提及的预设名称仅用于说明兼容性，其版权归各自作者所有。请自行获取并使用合法获得的预设，
 遵守所接入模型服务商的服务条款与当地法律法规。
-## 可视化 WebUI（v2.2.0 新增）
+## 可视化 WebUI（2.2.0 新增）
 
 插件内置独立的异步 WebUI 控制台（基于 AstrBot 原生 `aiohttp`，零额外前端 CDN 依赖），默认监听 `http://127.0.0.1:6186`。
 

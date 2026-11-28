@@ -138,7 +138,7 @@ def _resolve_data_dir() -> Path:
     "astrbot_plugin_st_preset",
     "guozichaolh",
     "无缝迁移 SillyTavern (酒馆) .json 预设并与 AstrBot 原生人格非破坏性融合",
-    "2.2.0",
+    "2.2.1",
 )
 class STPresetPlugin(Star):
     """AstrBot plugin for SillyTavern preset migration and non-destructive persona fusion."""
@@ -522,8 +522,8 @@ class STPresetPlugin(Star):
                         else _SYNTHETIC_TOOL_INSTRUCTION
                     )
 
-            # 3.5 用户输入应用 placement=1 的预设正则（如 Kemini 的
-            #     <interactive_input> 包裹）。必须在拼接 post_history 之前处理，
+            # 3.5 用户输入应用 placement=1 的预设正则（如 <interactive_input>
+            #     全文包裹类）。必须在拼接 post_history 之前处理，
             #     否则会把后置指令也一起包进去。处理后的哈希同样登记，防止
             #     下一轮（该输入进入历史后）被重复包裹。
             processed_prompt = raw_prompt
@@ -804,13 +804,26 @@ class STPresetPlugin(Star):
     async def cmd_webui(self, event: AstrMessageEvent):
         """查看插件可视化 WebUI 的运行状态与访问地址"""
         if self._webui_server and self._webui_server.running:
-            auth_hint = "已开启口令保护" if self._webui_server.token else "未设置口令"
-            yield event.plain_result(
-                "🌐 SillyTavern 预设 WebUI 运行中\n"
-                f"- 访问地址：{self._webui_server.url}\n"
-                f"- 监听绑定：{self._webui_server.host}:{self._webui_server.actual_port}\n"
-                f"- 访问保护：{auth_hint}"
-            )
+            server = self._webui_server
+            auth_hint = "已开启口令保护" if server.token else "未设置口令（仅建议本机回环绑定）"
+            lines = [
+                "🌐 SillyTavern 预设 WebUI 运行中",
+                f"- 访问地址：{server.url}",
+                f"- 监听绑定：{server.host}:{server.actual_port}",
+                f"- 访问保护：{auth_hint}",
+            ]
+            loopback = server.host in ("127.0.0.1", "::1", "localhost")
+            if loopback:
+                lines += [
+                    "",
+                    "⚠️ 当前仅监听本机回环地址，其他设备的浏览器无法直接访问：",
+                    "  · 方式一：插件配置 webui_host 改为 0.0.0.0 并重载插件",
+                    "    （服务器防火墙/安全组需放行该端口；非回行绑定会自动生成口令）",
+                    "  · 方式二：SSH 隧道 ssh -L 6186:127.0.0.1:6186 用户@服务器",
+                ]
+            if event.is_admin() and server.token:
+                lines.append(f"- 访问口令：{server.token}（仅管理员可见，请勿泄露）")
+            yield event.plain_result("\n".join(lines))
             return
         enabled = bool(self.config.get("webui_enabled", True))
         if not enabled:

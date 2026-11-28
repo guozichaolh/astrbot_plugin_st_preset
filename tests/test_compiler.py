@@ -503,5 +503,58 @@ class TestCleanerAndEdgeCases(unittest.TestCase):
         self.assertEqual(denoised[2]["content"][1]["type"], "image_url")
 
 
+
+    def test_ecosystem_compatibility_with_companion_and_antipromptinjector(self) -> None:
+        """Verify compatibility with private_companion tags, extra_user_content_parts, and stopped events."""
+        # 1. Cleaner preserves private_companion control tags while stripping ST thinking tags
+        raw_companion = (
+            "<thinking>内部推理</thinking>"
+            "<pc_reaction_expression>smile</pc_reaction_expression>"
+            "<game>今天天气真好呀~</game>"
+            "<disclaimer>虚构声明</disclaimer>"
+        )
+        cleaned = clean_response(raw_companion)
+        self.assertIn("<pc_reaction_expression>smile</pc_reaction_expression>", cleaned)
+        self.assertIn("今天天气真好呀~", cleaned)
+        self.assertNotIn("内部推理", cleaned)
+        self.assertNotIn("虚构声明", cleaned)
+
+        # 2. Stopped event (e.g. blocked by antipromptinjector) is skipped cleanly
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            (tmp_path / "presets").mkdir(parents=True)
+            (tmp_path / "presets" / "demo_rp.json").write_text(
+                __import__("json").dumps(_build_synthetic_preset(), ensure_ascii=False),
+                encoding="utf-8",
+            )
+            plugin = STPresetPlugin(
+                context=None,
+                config={
+                    "default_enabled": True,
+                    "default_preset": "demo_rp",
+                    "post_history_inject_mode": "extra_parts",
+                },
+                plugin_dir=tmp_path,
+                data_dir=tmp_path / "data",
+            )
+
+            # 2a. Stopped event must NOT be injected
+            req_blocked = MockProviderRequest(system_prompt="原生人格", prompt="bad")
+            event_blocked = MockEvent(umo="aiocqhttp:GroupMessage:777")
+            event_blocked.is_stopped = lambda: True  # type: ignore[attr-defined]
+            asyncio.run(plugin.on_llm_request(event_blocked, req_blocked))
+            self.assertEqual(req_blocked.system_prompt, "原生人格")
+            self.assertEqual(req_blocked.prompt, "bad")
+
+            # 2b. Normal event with extra_user_content_parts keeps req.prompt clean & appends TextPart
+            req_v4 = MockProviderRequest(system_prompt="原生人格", prompt="晚安呀")
+            req_v4.extra_user_content_parts = [{"type": "text", "text": "companion_cue"}]  # type: ignore[attr-defined]
+            event_ok = MockEvent(umo="aiocqhttp:FriendMessage:777")
+            asyncio.run(plugin.on_llm_request(event_ok, req_v4))
+            self.assertEqual(req_v4.prompt, "晚安呀")
+            self.assertEqual(len(req_v4.extra_user_content_parts), 2)
+            self.assertEqual(req_v4.extra_user_content_parts[0]["text"], "companion_cue")
+            self.assertIn("Respond directly to: 晚安呀", req_v4.extra_user_content_parts[1]["text"])
+
 if __name__ == "__main__":
     unittest.main()

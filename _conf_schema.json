@@ -82,5 +82,16 @@
     "type": "list",
     "hint": "若请求提示词包含这些关键词（不区分大小写），将视为后台静默任务直接放行，不注入 RP 预设。",
     "default": []
+  },
+  "post_history_inject_mode": {
+    "description": "后置指令 (post_history) 注入方式",
+    "type": "string",
+    "hint": "auto（推荐）：AstrBot v4 自动使用本轮临时 extra_user_content_parts(TextPart)，不污染历史/记忆插件；prompt：直接拼接到 req.prompt 末尾（兼容 v3）。",
+    "options": [
+      "auto",
+      "extra_parts",
+      "prompt"
+    ],
+    "default": "auto"
   }
 }

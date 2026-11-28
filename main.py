@@ -36,9 +36,18 @@ try:
     from astrbot.api.provider import LLMResponse, ProviderRequest
     from astrbot.api.star import Context, Star, StarTools, register
 
+    try:
+        from astrbot.api.agents import TextPart as _AstrTextPart
+    except ImportError:
+        try:
+            from astrbot.core.agent.message import TextPart as _AstrTextPart
+        except ImportError:
+            _AstrTextPart = None
+
     _ASTRBOT_AVAILABLE = True
 except ImportError:  # pragma: no cover - offline unit test fallback
     _ASTRBOT_AVAILABLE = False
+    _AstrTextPart = None  # type: ignore[assignment]
     logger = logging.getLogger("astrbot_plugin_st_preset")
     AstrBotConfig = dict  # type: ignore[misc, assignment]
     AstrMessageEvent = Any  # type: ignore[misc, assignment]
@@ -140,7 +149,7 @@ def _resolve_data_dir() -> Path:
     "astrbot_plugin_st_preset",
     "guozichaolh",
     "无缝迁移 SillyTavern (酒馆) .json 预设并与 AstrBot 原生人格非破坏性融合",
-    "2.3.6",
+    "2.4.0",
 )
 class STPresetPlugin(Star):
     """AstrBot plugin for SillyTavern preset migration and non-destructive persona fusion."""
@@ -396,7 +405,7 @@ class STPresetPlugin(Star):
     #     never receive raw thinking/disclaimer XML tags.
     # ------------------------------------------------------------------
 
-    @filter.on_llm_request(priority=-100)
+    @filter.on_llm_request(priority=-1500)
     async def on_llm_request(
         self,
         event: AstrMessageEvent,
@@ -404,6 +413,12 @@ class STPresetPlugin(Star):
     ) -> None:
         """Non-destructively fuse compiled ST preset with AstrBot native persona."""
         try:
+            # 尊重上游安全插件（如 antipromptinjector）的拦截决定，绝不绕过已中止事件
+            is_stopped_fn = getattr(event, "is_stopped", None)
+            if callable(is_stopped_fn) and is_stopped_fn():
+                logger.info("[st_preset] 上游插件已中止本轮事件，跳过预设注入")
+                return
+
             bypass, reason = should_bypass_request(
                 event,
                 req,
@@ -558,14 +573,36 @@ class STPresetPlugin(Star):
                 processed_hashes.add(self._msg_hash("user", processed_prompt))
                 self._hash_store.set(hash_key, sorted(processed_hashes)[-400:])
 
-            # 4. Inject post_history right after latest user input.
-            if post_history:
-                if processed_prompt.strip():
-                    req.prompt = f"{processed_prompt}\n\n{post_history}"
-                else:
-                    req.prompt = post_history
-            elif processed_prompt != raw_prompt:
+            # 4. Inject post_history:
+            #    AstrBot v4 优先写入本轮临时 req.extra_user_content_parts (TextPart)，
+            #    不污染持久化历史 / memory_companion 时间线，且与 private_companion 缓存策略兼容；
+            #    AstrBot v3 或显式选择 prompt 模式时回退拼接到 req.prompt 末尾。
+            inject_mode = str(self.config.get("post_history_inject_mode", "auto") or "auto").strip().lower()
+            injected_via = "none"
+            if processed_prompt != raw_prompt:
                 req.prompt = processed_prompt
+
+            if post_history:
+                extra_parts = getattr(req, "extra_user_content_parts", None)
+                use_extra = (
+                    inject_mode in ("auto", "extra_parts")
+                    and isinstance(extra_parts, list)
+                    and (_AstrTextPart is not None or inject_mode == "extra_parts")
+                )
+                if use_extra:
+                    part = (
+                        _AstrTextPart(text=post_history)
+                        if _AstrTextPart is not None
+                        else {"type": "text", "text": post_history}
+                    )
+                    req.extra_user_content_parts = [*extra_parts, part]
+                    injected_via = "extra_user_content_parts"
+                else:
+                    if processed_prompt.strip():
+                        req.prompt = f"{processed_prompt}\n\n{post_history}"
+                    else:
+                        req.prompt = post_history
+                    injected_via = "prompt"
 
             self._turn_injected_sessions[umo] = True
             self._last_trace[umo] = {
@@ -579,11 +616,12 @@ class STPresetPlugin(Star):
                 "final_sys_chars": len(req.system_prompt or ""),
                 "post_history_chars": len(post_history or ""),
                 "depth_injections": len(compiled.depth_injections),
+                "post_history_via": injected_via,
             }
             logger.info(
                 f"[st_preset] 已注入预设 '{compiled.name}' (umo={umo}, "
                 f"sys:{len(native_sys)}->{len(req.system_prompt or '')}字, "
-                f"post_hist:{len(post_history or '')}字, @D:{len(compiled.depth_injections)}条)"
+                f"post_hist:{len(post_history or '')}字({injected_via}), @D:{len(compiled.depth_injections)}条)"
             )
         except Exception as exc:
             logger.error(f"[st_preset] on_llm_request failed safely: {exc}", exc_info=True)

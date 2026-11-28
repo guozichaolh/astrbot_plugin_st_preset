@@ -640,7 +640,7 @@ function esc(s) {
 const BRIDGE = window.AstrBotPluginView || null;
 const PLUGIN_DIR_NAME = 'astrbot_plugin_st_preset';
 let _transport = 'bridge';            // bridge（经仪表盘转发）| direct（同源直连 + Key）
-let _bridgeEverWorked = false;
+let _bridgeApiWorked = false;
 let _bridgeReadyPromise = null;
 let _connDiagnosed = false;
 
@@ -702,7 +702,6 @@ function bridgeReady() {
     }
     _bridgeReadyPromise = Promise.race([
       BRIDGE.ready().then((c) => {
-        _bridgeEverWorked = true;
         hideConnBanner();
         return c;
       }),
@@ -793,17 +792,24 @@ async function api(path, opts = {}) {
     }
     let result;
     try {
-      if (method === 'GET' && !body) result = await BRIDGE.apiGet(ep);
-      else result = await BRIDGE.apiPost(ep, body || {});
+      const call = (method === 'GET' && !body)
+        ? BRIDGE.apiGet(ep)
+        : BRIDGE.apiPost(ep, body || {});
+      result = await Promise.race([
+        Promise.resolve(call),
+        new Promise((_, rej) => setTimeout(
+          () => rej(new Error('桥接调用超时（宿主未响应 api 转发）')), 5000)),
+      ]);
     } catch (e) {
-      if (!_bridgeEverWorked && method === 'GET') {
-        // 桥接从未成功过：安全的 GET 降级直连重试
+      if (!_bridgeApiWorked) {
+        // 桥接从未成功转发过任何 API：宿主不响应/不支持，降级直连。
+        // 变更类操作此时并未到达服务器，重试安全。
         _transport = 'direct';
         return await directApi(ep, method, body);
       }
       throw new Error((e && e.message) || '桥接调用失败');
     }
-    _bridgeEverWorked = true;
+    _bridgeApiWorked = true;
     if (result && result.error) throw new Error(result.error);
     return result;
   }

@@ -404,9 +404,9 @@ class TestMacroExpansionAndCompiler(unittest.TestCase):
         bypass, _ = should_bypass_request(event, req_summary)
         self.assertTrue(bypass)
 
-        # Normal RP chat should NOT be bypassed
+        # Normal RP chat (even when memory plugins mention long-term memory or summarize) must NOT be bypassed
         req_normal = MockProviderRequest(
-            system_prompt="你是活泼可爱的助手。",
+            system_prompt="你是活泼可爱的助手。以下是检索到的 long-term memory 片段，请自然参考并 summarize 你的想法。",
             prompt="今晚吃什么好呢？",
         )
         bypass, _ = should_bypass_request(event, req_normal)

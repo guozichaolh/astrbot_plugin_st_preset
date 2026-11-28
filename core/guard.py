@@ -14,14 +14,14 @@ SYNTHETIC_TOOL_NAME = "st_preset_emit_response"
 # Heuristic patterns identifying background/silent/utility LLM calls (summarizers, memory
 # extractors, MVU variable updaters, structured JSON schema tasks, title generators).
 _DEFAULT_BYPASS_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\b(?:json\s*schema|json_object|response_format)\b", re.IGNORECASE),
+    re.compile(r"\b(?:json_object|response_format)\b", re.IGNORECASE),
     re.compile(r"\b(?:return|output|respond)\s+(?:only\s+)?(?:valid\s+)?json\b", re.IGNORECASE),
     re.compile(r"(?:只|仅|严格)(?:输出|返回|回复)\s*(?:合法的\s*)?JSON", re.IGNORECASE),
-    re.compile(r"\b(?:summarize|summarization|conversation\s+summary)\b", re.IGNORECASE),
-    re.compile(r"(?:总结以下对话|对话总结|摘要生成|上下文压缩|历史总结)", re.IGNORECASE),
-    re.compile(r"\b(?:extract\s+memor|memory\s+extract|long[\s-]term\s+memory)\b", re.IGNORECASE),
-    re.compile(r"(?:记忆提取|提取记忆|提取关键事实|更新变量|变量更新)", re.IGNORECASE),
-    re.compile(r"\b(?:mvu|update_variables|variable_update|title\s+generator)\b", re.IGNORECASE),
+    re.compile(r"\b(?:summarize\s+the\s+(?:above|following)\s+conversation|conversation\s+summary\s+task)\b", re.IGNORECASE),
+    re.compile(r"(?:请?总结以下对话|生成对话摘要|上下文压缩任务|历史对话压缩)", re.IGNORECASE),
+    re.compile(r"\b(?:extract\s+memories\s+from\s+the\s+conversation|memory\s+extraction\s+task)\b", re.IGNORECASE),
+    re.compile(r"(?:请?从以下对话中提取记忆|提取以下对话的关键事实)", re.IGNORECASE),
+    re.compile(r"\b(?:mvu_update|update_variables|variable_update_task|generate\s+a\s+concise\s+title)\b", re.IGNORECASE),
 )
 
 

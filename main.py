@@ -140,7 +140,7 @@ def _resolve_data_dir() -> Path:
     "astrbot_plugin_st_preset",
     "guozichaolh",
     "无缝迁移 SillyTavern (酒馆) .json 预设并与 AstrBot 原生人格非破坏性融合",
-    "2.3.5",
+    "2.3.6",
 )
 class STPresetPlugin(Star):
     """AstrBot plugin for SillyTavern preset migration and non-destructive persona fusion."""
@@ -174,6 +174,7 @@ class STPresetPlugin(Star):
         # Track per-session bypass status for the current in-flight turn so on_llm_response
         # does not alter responses from bypassed background tasks.
         self._turn_injected_sessions: dict[str, bool] = {}
+        self._last_trace: dict[str, dict[str, Any]] = {}
         self._preset_index: dict[str, Path] = {}
         self._refresh_preset_index()
         self._webui_server: WebUIServer | None = None
@@ -412,12 +413,30 @@ class STPresetPlugin(Star):
             if bypass:
                 if umo:
                     self._turn_injected_sessions[umo] = False
-                logger.debug(f"[st_preset] Request bypassed ({reason})")
+                    self._last_trace[umo] = {
+                        "ts": time.time(),
+                        "status": "bypassed",
+                        "reason": reason,
+                        "umo": umo,
+                    }
+                logger.info(f"[st_preset] 跳过注入（后台/结构化请求）: umo={umo}, reason={reason}")
                 return
 
             session_cfg = self.state.get(umo)
             if not session_cfg.enabled or not session_cfg.preset_name:
                 self._turn_injected_sessions[umo] = False
+                self._last_trace[umo] = {
+                    "ts": time.time(),
+                    "status": "disabled",
+                    "reason": "session_disabled" if not session_cfg.enabled else "no_preset_bound",
+                    "umo": umo,
+                    "enabled": session_cfg.enabled,
+                    "preset": session_cfg.preset_name,
+                }
+                logger.info(
+                    f"[st_preset] 跳过注入（会话未启用或未绑定预设）: umo={umo}, "
+                    f"enabled={session_cfg.enabled}, preset={session_cfg.preset_name!r}"
+                )
                 return
 
             preset_path = self._resolve_preset_path(session_cfg.preset_name)
@@ -549,9 +568,22 @@ class STPresetPlugin(Star):
                 req.prompt = processed_prompt
 
             self._turn_injected_sessions[umo] = True
-            logger.debug(
-                f"[st_preset] Injected preset '{compiled.name}' (cid={compiled.character_id_used}, "
-                f"enabled={compiled.enabled_count}) for session {umo}"
+            self._last_trace[umo] = {
+                "ts": time.time(),
+                "status": "injected",
+                "umo": umo,
+                "preset": compiled.name,
+                "cid": compiled.character_id_used,
+                "enabled_entries": compiled.enabled_count,
+                "native_sys_chars": len(native_sys),
+                "final_sys_chars": len(req.system_prompt or ""),
+                "post_history_chars": len(post_history or ""),
+                "depth_injections": len(compiled.depth_injections),
+            }
+            logger.info(
+                f"[st_preset] 已注入预设 '{compiled.name}' (umo={umo}, "
+                f"sys:{len(native_sys)}->{len(req.system_prompt or '')}字, "
+                f"post_hist:{len(post_history or '')}字, @D:{len(compiled.depth_injections)}条)"
             )
         except Exception as exc:
             logger.error(f"[st_preset] on_llm_request failed safely: {exc}", exc_info=True)
@@ -602,6 +634,10 @@ class STPresetPlugin(Star):
             )
             resp.completion_text = cleaned
             self._sync_result_chain_text(resp, cleaned)
+            if cleaned != str(raw_text):
+                logger.info(
+                    f"[st_preset] 已清洗响应文本 (umo={umo}, {len(str(raw_text))}->{len(cleaned)}字)"
+                )
         except Exception as exc:
             logger.error(f"[st_preset] on_llm_response failed safely: {exc}", exc_info=True)
 
@@ -804,8 +840,28 @@ class STPresetPlugin(Star):
             f"- 绑定预设：{cfg.preset_name or '未设置'}\n"
             f"- 历史去噪：{'开启' if self.config.get('enable_history_denoise', True) else '关闭'}\n"
             f"- 响应清洗：{'开启' if self.config.get('enable_response_clean', True) else '关闭'}\n"
-            f"- 合成函数防截断：{synthetic_flag}"
+            f"- 合成函数防截断：{synthetic_flag}\n"
+            f"- 当前会话 UMO：{umo}"
         )
+
+    @stpreset.command("debug")
+    async def cmd_debug(self, event: AstrMessageEvent):
+        """查看本会话最近一次 LLM 请求的注入诊断记录"""
+        umo = str(getattr(event, "unified_msg_origin", "") or "")
+        trace = self._last_trace.get(umo)
+        if not trace:
+            yield event.plain_result(
+                f"本会话 ({umo}) 尚未记录到 on_llm_request 触发。\n"
+                "请先发一条普通对话触发大模型回复，再执行 /stpreset debug；\n"
+                "若对话后仍无记录，请检查 AstrBot 配置文件中该会话对应的插件白名单是否启用了 astrbot_plugin_st_preset。"
+            )
+            return
+        lines = ["🔍 最近一次 LLM 请求诊断：", f"- 会话 UMO：{umo}"]
+        for k, v in trace.items():
+            if k in ("umo", "ts"):
+                continue
+            lines.append(f"- {k}：{v}")
+        yield event.plain_result("\n".join(lines))
 
     def _register_dashboard_apis(self) -> None:
         """向 AstrBot 仪表盘注册插件页面 Web API。

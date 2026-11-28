@@ -113,7 +113,7 @@ class TestDashboardPage(unittest.TestCase):
         self.assertIsInstance(result, dict)
         self.assertIn("preset_count", result)
         self.assertIn("config", result)
-        self.assertEqual(result["version"], "2.3.5")
+        self.assertEqual(result["version"], "2.3.6")
 
 
 

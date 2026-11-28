@@ -2,7 +2,7 @@ name: astrbot_plugin_st_preset
 display_name: SillyTavern 预设迁移插件
 desc: 无缝迁移 SillyTavern (酒馆) .json 预设并与 AstrBot 原生人格非破坏性融合，内置可视化 WebUI、两遍宏编译、三段式锚点切片、预设正则、响应去噪与外部工具零冲突隔离。
 short_desc: 迁移 SillyTavern 预设并融合 AstrBot 原生人格（含 WebUI）
-version: 2.3.5
+version: 2.3.6
 author: guozichaolh
 repo: https://github.com/guozichaolh/astrbot_plugin_st_preset
 astrbot_version: ">=3.4.21"

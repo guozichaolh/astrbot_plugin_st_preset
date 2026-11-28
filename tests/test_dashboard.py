@@ -113,8 +113,36 @@ class TestDashboardPage(unittest.TestCase):
         self.assertIsInstance(result, dict)
         self.assertIn("preset_count", result)
         self.assertIn("config", result)
-        self.assertEqual(result["version"], "2.3.4")
+        self.assertEqual(result["version"], "2.3.5")
 
+
+
+    def test_presets_and_sessions_return_wrapped_dicts(self):
+        self.plugin._register_dashboard_apis()
+        handlers = {(r, m[0]): h for r, m, h in self.ctx.registered}
+        import asyncio
+
+        presets_res = asyncio.run(handlers[(f"/{PLUGIN_NAME}/presets", "GET")]())
+        self.assertIsInstance(presets_res, dict)
+        self.assertIn("presets", presets_res)
+        self.assertIsInstance(presets_res["presets"], list)
+
+        sessions_res = asyncio.run(handlers[(f"/{PLUGIN_NAME}/sessions", "GET")]())
+        self.assertIsInstance(sessions_res, dict)
+        self.assertIn("sessions", sessions_res)
+        self.assertIsInstance(sessions_res["sessions"], list)
+
+    def test_dashboard_view_is_sandbox_iframe_safe(self):
+        html = (PLUGIN_ROOT / "views" / "console" / "index.html").read_text(encoding="utf-8")
+        # Must wrap localStorage in try/catch helpers (sandboxed iframe lacks allow-same-origin)
+        for idx, line in enumerate(html.splitlines(), 1):
+            if "localStorage." in line:
+                self.assertIn("try {", line, f"Bare localStorage call on line {idx}: {line}")
+        # Must map POST config/sessions to config/save and sessions/save
+        self.assertIn("config/save", html)
+        self.assertIn("sessions/save", html)
+        # Must not call window.confirm() directly (blocked in sandboxed iframe)
+        self.assertNotIn("if (!confirm(", html)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -613,6 +613,17 @@
   <div class="toast-wrap" id="toastWrap"></div>
 
 <script>
+// Sandboxed iframe safe storage helpers (AstrBot Dashboard iframe lacks allow-same-origin)
+function safeStorageGet(key, fallback = '') {
+  try { return window.localStorage.getItem(key) ?? fallback; } catch (_) { return fallback; }
+}
+function safeStorageSet(key, val) {
+  try { window.localStorage.setItem(key, val); } catch (_) {}
+}
+function safeStorageRemove(key) {
+  try { window.localStorage.removeItem(key); } catch (_) {}
+}
+
 const state = {
   presets: [],
   selectedPreset: null,
@@ -621,7 +632,7 @@ const state = {
   previewData: null,
   previewTab: 'wrapped_system_prompt',
   cardUploadUmo: null,
-  token: localStorage.getItem('st_preset_token') || '',
+  token: safeStorageGet('st_preset_token', ''),
 };
 
 function toast(msg, type = 'info') {
@@ -637,7 +648,9 @@ function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
 
-const BRIDGE = window.AstrBotPluginView || null;
+function getBridge() {
+  return window.AstrBotPluginView || window.AstrBotPluginPage || null;
+}
 const PLUGIN_DIR_NAME = 'astrbot_plugin_st_preset';
 let _transport = 'bridge';            // bridge（经仪表盘转发）| direct（同源直连 + Key）
 let _bridgeApiWorked = false;
@@ -667,7 +680,7 @@ function openKeyModal() {
   const hint = document.getElementById('authModalHint');
   if (hint) {
     hint.textContent = '仪表盘桥接不可用，已切换为直连模式：请粘贴 AstrBot OpenAPI Key' +
-      '（abk_ 开头，需含 plugin 权限；在 AstrBot WebUI 设置中创建），一次填写长期生效。';
+      '（abk_ 开头，需含 plugin 权限；在 AstrBot WebUI 设置中创建）。';
   }
   const modal = document.getElementById('authModal');
   if (modal) modal.classList.add('open');
@@ -676,39 +689,33 @@ function openKeyModal() {
 function diagnoseConn(errText) {
   if (_connDiagnosed) return;
   _connDiagnosed = true;
-  const ver = '2.3.3';
+  const ver = '2.3.5';
+  const b = getBridge();
   let hint;
-  if (!BRIDGE) {
-    hint = '此页面未检测到仪表盘桥接。已自动切换直连模式：\n' +
-      '按弹窗提示填写 AstrBot OpenAPI Key（abk_ 开头）即可正常使用。\n' +
-      '若弹窗未出现，刷新页面（Ctrl+F5）。';
-  } else if (_transport === 'direct') {
-    hint = '仪表盘桥接不可用，已自动切换直连模式（需 OpenAPI Key）。\n' +
-      '按弹窗提示填写 abk_ 开头的 Key 即可。若仍有问题：\n' +
-      '1) 确认服务器插件版本为 ' + ver + '；2) 重载插件；3) 刷新页面（Ctrl+F5）。';
+  if (!b) {
+    hint = '此页面未检测到仪表盘桥接。若在 AstrBot 仪表盘中打开，请刷新页面（Ctrl+F5）并确认插件已重载至 v' + ver + '。';
   } else {
-    hint = '接口调用失败：' + errText + '\n若持续出现：1) 确认服务器插件版本为 ' + ver +
-      '；2) 重载插件；3) QQ 内发送 /stpreset status 对照状态。';
+    hint = '接口调用失败：' + errText + '\n请确认：1) 插件版本为 v' + ver + ' 并已重载；2) 查看 AstrBot 控制台日志。';
   }
   showConnBanner('⚠️ 控制台连接诊断\n' + hint);
 }
 
 function bridgeReady() {
   if (!_bridgeReadyPromise) {
-    if (!BRIDGE || typeof BRIDGE.ready !== 'function') {
+    const b = getBridge();
+    if (!b || typeof b.ready !== 'function') {
       _transport = 'direct';
       _bridgeReadyPromise = Promise.reject(new Error('宿主 Bridge 不存在'));
       return _bridgeReadyPromise;
     }
     _bridgeReadyPromise = Promise.race([
-      BRIDGE.ready().then((c) => {
+      b.ready().then((c) => {
         hideConnBanner();
         return c;
       }),
       new Promise((_, rej) => setTimeout(
-        () => rej(new Error('桥接握手超时')), 3500)),
+        () => rej(new Error('桥接握手超时')), 5000)),
     ]).catch((e) => {
-      // 握手失败/超时：降级直连（需 OpenAPI Key），不再等待
       _transport = 'direct';
       _connDiagnosed = false;
       diagnoseConn(String(e && e.message || e));
@@ -718,23 +725,70 @@ function bridgeReady() {
   return _bridgeReadyPromise;
 }
 
+function mapDashboardEndpoint(ep, method, body) {
+  if (ep === 'config' && method === 'POST') {
+    return { ep: 'config/save', method: 'POST', body: body || {} };
+  }
+  if (ep === 'sessions' && method === 'POST') {
+    return { ep: 'sessions/save', method: 'POST', body: body || {} };
+  }
+  if (method === 'DELETE') {
+    const mDel = ep.match(/^(presets|sessions|cards)\/(.+)$/);
+    if (mDel) {
+      return {
+        ep: mDel[1] + '/delete',
+        method: 'POST',
+        body: mDel[1] === 'presets'
+          ? { name: decodeURIComponent(mDel[2]) }
+          : { umo: decodeURIComponent(mDel[2]) },
+      };
+    }
+  }
+  const mToggle = ep.match(/^presets\/(.+)\/toggle-entry$/);
+  if (mToggle) {
+    return {
+      ep: 'presets/toggle-entry',
+      method: 'POST',
+      body: Object.assign({ name: decodeURIComponent(mToggle[1]) }, body || {}),
+    };
+  }
+  const mPreview = ep.match(/^presets\/(.+)\/preview$/);
+  if (mPreview) {
+    return {
+      ep: 'presets/preview',
+      method: 'POST',
+      body: Object.assign({ name: decodeURIComponent(mPreview[1]) }, body || {}),
+    };
+  }
+  const mDetail = ep.match(/^presets\/([^/]+)$/);
+  if (mDetail && method === 'GET' && ep !== 'presets') {
+    return {
+      ep: 'presets/detail',
+      method: 'POST',
+      body: { name: decodeURIComponent(mDetail[1]) },
+    };
+  }
+  return { ep, method, body };
+}
+
 async function directApi(ep, method, body) {
+  const mapped = mapDashboardEndpoint(ep, method, body);
   const headers = { 'Content-Type': 'application/json' };
   if (state.token) headers['Authorization'] = 'Bearer ' + state.token;
   const res = await fetch(
-    '/api/v1/plugins/extensions/' + PLUGIN_DIR_NAME + '/' + ep,
+    '/api/v1/plugins/extensions/' + PLUGIN_DIR_NAME + '/' + mapped.ep,
     {
-      method,
+      method: mapped.method,
       headers,
-      body: (method === 'GET' || body === null || body === undefined)
+      body: (mapped.method === 'GET' || mapped.body === null || mapped.body === undefined)
         ? undefined
-        : JSON.stringify(body),
+        : JSON.stringify(mapped.body),
     },
   );
   const data = await res.json().catch(() => ({}));
   if (res.status === 401 || res.status === 403) {
     state.token = '';
-    localStorage.removeItem('st_preset_token');
+    safeStorageRemove('st_preset_token');
     openKeyModal();
     throw new Error('直连鉴权失败：请在弹窗中填写 OpenAPI Key（abk_ 开头）');
   }
@@ -744,7 +798,8 @@ async function directApi(ep, method, body) {
 }
 
 async function api(path, opts = {}) {
-  if (BRIDGE) {
+  const bridge = getBridge();
+  if (bridge) {
     let ep = path.replace(/^\/api\//, '');
     const method = (opts.method || 'GET').toUpperCase();
     let body = null;
@@ -765,51 +820,26 @@ async function api(path, opts = {}) {
     if (_transport === 'direct') {
       return await directApi(ep, method, body);
     }
-    // Bridge 转发模式
-    if (method === 'DELETE') {
-      const mDel = ep.match(/^(presets|sessions|cards)\/(.+)$/);
-      if (mDel) {
-        ep = mDel[1] + '/delete';
-        body = mDel[1] === 'presets'
-          ? { name: decodeURIComponent(mDel[2]) }
-          : { umo: decodeURIComponent(mDel[2]) };
-      }
-    }
-    const mToggle = ep.match(/^presets\/(.+)\/toggle-entry$/);
-    if (mToggle) {
-      ep = 'presets/toggle-entry';
-      body = Object.assign({ name: decodeURIComponent(mToggle[1]) }, body || {});
-    }
-    const mPreview = ep.match(/^presets\/(.+)\/preview$/);
-    if (mPreview) {
-      ep = 'presets/preview';
-      body = Object.assign({ name: decodeURIComponent(mPreview[1]) }, body || {});
-    }
-    const mDetail = ep.match(/^presets\/([^/]+)$/);
-    if (mDetail && method === 'GET' && ep !== 'presets') {
-      ep = 'presets/detail';
-      body = { name: decodeURIComponent(mDetail[1]) };
-    }
+    const mapped = mapDashboardEndpoint(ep, method, body);
     let result;
     try {
-      const call = (method === 'GET' && !body)
-        ? BRIDGE.apiGet(ep)
-        : BRIDGE.apiPost(ep, body || {});
+      const call = (mapped.method === 'GET' && !mapped.body)
+        ? bridge.apiGet(mapped.ep)
+        : bridge.apiPost(mapped.ep, mapped.body || {});
       result = await Promise.race([
         Promise.resolve(call),
         new Promise((_, rej) => setTimeout(
-          () => rej(new Error('桥接调用超时（宿主未响应 api 转发）')), 5000)),
+          () => rej(new Error('桥接调用超时（宿主未响应 api 转发）')), 8000)),
       ]);
     } catch (e) {
       if (!_bridgeApiWorked) {
-        // 桥接从未成功转发过任何 API：宿主不响应/不支持，降级直连。
-        // 变更类操作此时并未到达服务器，重试安全。
         _transport = 'direct';
         return await directApi(ep, method, body);
       }
       throw new Error((e && e.message) || '桥接调用失败');
     }
     _bridgeApiWorked = true;
+    hideConnBanner();
     if (result && result.error) throw new Error(result.error);
     return result;
   }
@@ -840,18 +870,18 @@ document.querySelectorAll('.nav-btn').forEach(btn => {
 });
 
 // Theme toggle
-const savedTheme = localStorage.getItem('st_preset_theme') || 'dark';
+const savedTheme = safeStorageGet('st_preset_theme', 'dark');
 document.documentElement.setAttribute('data-theme', savedTheme);
 document.getElementById('themeToggle').addEventListener('click', () => {
   const next = document.documentElement.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
   document.documentElement.setAttribute('data-theme', next);
-  localStorage.setItem('st_preset_theme', next);
+  safeStorageSet('st_preset_theme', next);
 });
 
 // Auth
 async function submitToken() {
   state.token = document.getElementById('authTokenInput').value.trim();
-  localStorage.setItem('st_preset_token', state.token);
+  safeStorageSet('st_preset_token', state.token);
   try {
     const st = await api('/api/auth/status');
     if (st.authenticated) {
@@ -894,7 +924,7 @@ async function loadOverview() {
 async function loadPresets() {
   try {
     const d = await api('/api/presets');
-    state.presets = d.presets || [];
+    state.presets = Array.isArray(d) ? d : (d && d.presets) || [];
     populatePresetSelects();
     renderPresetList();
     if (state.selectedPreset && state.presets.some(p => p.name === state.selectedPreset)) {
@@ -1091,7 +1121,7 @@ async function toggleEntry(presetName, identifier, enabled) {
 }
 
 async function deletePreset(name) {
-  if (!confirm(`确认删除用户预设「${name}」？`)) return;
+  // Sandboxed iframe blocks window.confirm; proceed directly with toast feedback
   try {
     await api('/api/presets/' + encodeURIComponent(name), { method: 'DELETE' });
     state.selectedPreset = null;
@@ -1161,7 +1191,7 @@ async function restoreSamplingParams() {
 async function loadSessions() {
   try {
     const d = await api('/api/sessions');
-    const rows = d.sessions || [];
+    const rows = Array.isArray(d) ? d : (d && d.sessions) || [];
     const tbody = document.getElementById('sessionsTbody');
     if (!rows.length) {
       tbody.innerHTML = '<tr><td colspan="5" style="text-align:center;color:var(--text-muted);padding:24px;">暂无已配置会话，可在上方新增或直接在 QQ 中使用 /stpreset use</td></tr>';
@@ -1220,7 +1250,7 @@ async function updateSessionRow(umo, enabled, preset_name) {
 }
 
 async function deleteSession(umo) {
-  if (!confirm(`确认移除会话 ${umo} 的独立配置？`)) return;
+  // Sandboxed iframe blocks window.confirm; proceed directly with toast feedback
   try {
     await api('/api/sessions/' + encodeURIComponent(umo), { method: 'DELETE' });
     toast('已移除会话独立配置', 'ok');
@@ -1385,18 +1415,31 @@ async function saveSettings() {
 }
 
 async function initApp() {
-  const auth = await fetch('/api/auth/status', {
-    headers: state.token ? { 'Authorization': 'Bearer ' + state.token } : {}
-  }).then(r => r.json()).catch(() => ({ auth_required: false, authenticated: true }));
-  if (auth.auth_required && !auth.authenticated) {
-    document.getElementById('authModal').classList.add('open');
-    return;
+  const bridge = getBridge();
+  if (bridge) {
+    try {
+      await bridgeReady();
+    } catch (_) {
+      // Handled by bridgeReady -> direct fallback
+    }
+  } else {
+    const auth = await fetch('/api/auth/status', {
+      headers: state.token ? { 'Authorization': 'Bearer ' + state.token } : {}
+    }).then(r => r.json()).catch(() => ({ auth_required: false, authenticated: true }));
+    if (auth.auth_required && !auth.authenticated) {
+      document.getElementById('authModal').classList.add('open');
+      return;
+    }
   }
   await loadOverview();
   await loadPresets();
 }
 
-initApp();
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', () => { initApp(); });
+} else {
+  initApp();
+}
 </script>
 </body>
 </html>

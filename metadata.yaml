@@ -1,0 +1,9 @@
+name: astrbot_plugin_st_preset
+display_name: 酒馆预设迁移(ST Preset)
+desc: 让 AstrBot 兼容 SillyTavern(酒馆) Chat Completion 预设：宏引擎、prompt_order 编排、@D 深度注入、预设自带正则脚本、采样参数同步与角色卡绑定。
+short_desc: 导入酒馆预设 JSON，按酒馆语义拼装提示词
+version: v1.0.0
+author: tavern-user
+repo: "https://github.com/guozichaolh/astrbot_plugin_st_preset"
+astrbot_version: ">=4.0.0"
+category: ai_context

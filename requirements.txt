@@ -1,0 +1,2 @@
+# regex: 支持 JS 风格变长 lookbehind 的正则引擎（酒馆预设自带脚本依赖）
+regex>=2023.10

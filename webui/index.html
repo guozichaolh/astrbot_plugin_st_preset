@@ -1,0 +1,1226 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>ST Preset Studio · AstrBot 酒馆预设控制台</title>
+<style>
+  :root {
+    --bg: #0f1117;
+    --bg-elev: #161922;
+    --bg-card: #1c202b;
+    --bg-hover: #242938;
+    --border: #2a3040;
+    --text: #e6e9f2;
+    --text-muted: #939bb0;
+    --accent: #6c8cff;
+    --accent-hover: #839eff;
+    --accent-soft: rgba(108, 140, 255, 0.14);
+    --green: #38c976;
+    --green-soft: rgba(56, 201, 118, 0.14);
+    --amber: #f5a623;
+    --amber-soft: rgba(245, 166, 35, 0.14);
+    --red: #f25f5c;
+    --red-soft: rgba(242, 95, 92, 0.14);
+    --radius: 10px;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  [data-theme="light"] {
+    --bg: #f4f6fa;
+    --bg-elev: #ffffff;
+    --bg-card: #ffffff;
+    --bg-hover: #eef1f7;
+    --border: #dce1ec;
+    --text: #1c2230;
+    --text-muted: #616b80;
+    --accent: #4c6ef5;
+    --accent-hover: #3b5bdb;
+    --accent-soft: rgba(76, 110, 245, 0.10);
+    --green: #1e9e56;
+    --green-soft: rgba(30, 158, 86, 0.12);
+    --amber: #c97a00;
+    --amber-soft: rgba(201, 122, 0, 0.12);
+    --red: #d9383a;
+    --red-soft: rgba(217, 56, 58, 0.12);
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: var(--sans);
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.55;
+    min-height: 100vh;
+    display: flex;
+  }
+  /* Sidebar */
+  .sidebar {
+    width: 236px;
+    flex-shrink: 0;
+    background: var(--bg-elev);
+    border-right: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    padding: 18px 14px;
+    position: sticky;
+    top: 0;
+    height: 100vh;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 4px 8px 16px;
+    border-bottom: 1px solid var(--border);
+    margin-bottom: 14px;
+  }
+  .brand-logo {
+    width: 34px;
+    height: 34px;
+    border-radius: 9px;
+    background: linear-gradient(135deg, #6c8cff, #a875ff);
+    display: grid;
+    place-items: center;
+    font-weight: 700;
+    color: #fff;
+    font-size: 15px;
+    flex-shrink: 0;
+  }
+  .brand-title { font-weight: 700; font-size: 15px; }
+  .brand-sub { font-size: 11px; color: var(--text-muted); }
+  .nav { display: flex; flex-direction: column; gap: 4px; flex: 1; }
+  .nav-btn {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    padding: 10px 12px;
+    border: none;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 14px;
+    font-weight: 500;
+    cursor: pointer;
+    text-align: left;
+    transition: all 0.15s ease;
+  }
+  .nav-btn:hover { background: var(--bg-hover); color: var(--text); }
+  .nav-btn.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+  .sidebar-footer {
+    border-top: 1px solid var(--border);
+    padding-top: 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+  /* Main */
+  .main {
+    flex: 1;
+    min-width: 0;
+    padding: 24px 28px;
+    max-width: 1440px;
+  }
+  .page { display: none; }
+  .page.active { display: block; }
+  .page-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 12px;
+    margin-bottom: 20px;
+  }
+  .page-title { font-size: 22px; font-weight: 700; }
+  .page-desc { font-size: 13px; color: var(--text-muted); margin-top: 2px; }
+  /* Cards & Grid */
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+    gap: 14px;
+    margin-bottom: 20px;
+  }
+  .card {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 16px 18px;
+  }
+  .kpi-label { font-size: 12px; color: var(--text-muted); }
+  .kpi-val { font-size: 28px; font-weight: 700; margin-top: 4px; }
+  .kpi-sub { font-size: 12px; color: var(--text-muted); margin-top: 4px; }
+  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  .split-layout { display: grid; grid-template-columns: 310px 1fr; gap: 16px; align-items: start; }
+  /* Buttons & Inputs */
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 8px 14px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--bg-elev);
+    color: var(--text);
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: all 0.15s;
+  }
+  .btn:hover { background: var(--bg-hover); }
+  .btn-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .btn-primary:hover { background: var(--accent-hover); }
+  .btn-danger { color: var(--red); border-color: rgba(242, 95, 92, 0.35); }
+  .btn-danger:hover { background: var(--red-soft); }
+  .btn-sm { padding: 5px 10px; font-size: 12px; }
+  .input, .select, .textarea {
+    width: 100%;
+    padding: 8px 11px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    color: var(--text);
+    font-size: 13px;
+    font-family: inherit;
+    outline: none;
+  }
+  .input:focus, .select:focus, .textarea:focus { border-color: var(--accent); }
+  .textarea { font-family: var(--mono); resize: vertical; min-height: 110px; }
+  .field { margin-bottom: 12px; }
+  .field label { display: block; font-size: 12px; color: var(--text-muted); margin-bottom: 5px; font-weight: 500; }
+  /* Badges */
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    background: var(--bg-hover);
+    color: var(--text-muted);
+  }
+  .badge-accent { background: var(--accent-soft); color: var(--accent); }
+  .badge-green { background: var(--green-soft); color: var(--green); }
+  .badge-amber { background: var(--amber-soft); color: var(--amber); }
+  .badge-red { background: var(--red-soft); color: var(--red); }
+  /* Toggle Switch */
+  .switch {
+    position: relative;
+    display: inline-block;
+    width: 38px;
+    height: 21px;
+    flex-shrink: 0;
+  }
+  .switch input { opacity: 0; width: 0; height: 0; }
+  .slider {
+    position: absolute;
+    inset: 0;
+    background: var(--border);
+    border-radius: 999px;
+    cursor: pointer;
+    transition: 0.2s;
+  }
+  .slider:before {
+    content: "";
+    position: absolute;
+    width: 15px;
+    height: 15px;
+    left: 3px;
+    bottom: 3px;
+    background: #fff;
+    border-radius: 50%;
+    transition: 0.2s;
+  }
+  .switch input:checked + .slider { background: var(--accent); }
+  .switch input:checked + .slider:before { transform: translateX(17px); }
+  /* Preset List */
+  .preset-item {
+    padding: 11px 12px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    margin-bottom: 8px;
+    cursor: pointer;
+    transition: all 0.15s;
+    background: var(--bg);
+  }
+  .preset-item:hover { border-color: var(--accent); }
+  .preset-item.active { border-color: var(--accent); background: var(--accent-soft); }
+  .preset-item-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+  .preset-name { font-weight: 600; font-size: 13px; word-break: break-all; }
+  .preset-meta { font-size: 11px; color: var(--text-muted); margin-top: 5px; display: flex; gap: 8px; flex-wrap: wrap; }
+  /* Tabs */
+  .subtabs { display: flex; gap: 6px; border-bottom: 1px solid var(--border); margin-bottom: 14px; flex-wrap: wrap; }
+  .subtab {
+    padding: 8px 13px;
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    border-bottom: 2px solid transparent;
+    margin-bottom: -1px;
+  }
+  .subtab.active { color: var(--accent); border-bottom-color: var(--accent); font-weight: 600; }
+  /* Entry list */
+  .entry-row {
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 12px;
+    margin-bottom: 8px;
+    background: var(--bg);
+  }
+  .entry-row.anchor {
+    border-style: dashed;
+    border-color: var(--accent);
+    background: var(--accent-soft);
+  }
+  .entry-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .entry-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 13px; font-weight: 600; }
+  .entry-content {
+    margin-top: 8px;
+    padding: 8px 10px;
+    background: var(--bg-elev);
+    border-radius: 6px;
+    font-family: var(--mono);
+    font-size: 12px;
+    white-space: pre-wrap;
+    word-break: break-word;
+    color: var(--text-muted);
+    max-height: 220px;
+    overflow: auto;
+    display: none;
+  }
+  .entry-content.open { display: block; }
+  /* Table */
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+  th { font-size: 12px; color: var(--text-muted); font-weight: 600; }
+  /* Dropzone */
+  .dropzone {
+    border: 1.5px dashed var(--border);
+    border-radius: var(--radius);
+    padding: 20px;
+    text-align: center;
+    color: var(--text-muted);
+    font-size: 13px;
+    cursor: pointer;
+    transition: all 0.15s;
+  }
+  .dropzone:hover, .dropzone.drag { border-color: var(--accent); background: var(--accent-soft); color: var(--text); }
+  /* Code output */
+  .code-box {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 12px;
+    font-family: var(--mono);
+    font-size: 12px;
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 420px;
+    overflow: auto;
+  }
+  /* Toast & Modal */
+  .toast-wrap { position: fixed; right: 20px; bottom: 20px; z-index: 999; display: flex; flex-direction: column; gap: 8px; }
+  .toast {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--accent);
+    padding: 10px 14px;
+    border-radius: 8px;
+    font-size: 13px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25);
+    max-width: 380px;
+  }
+  .toast.err { border-left-color: var(--red); }
+  .toast.ok { border-left-color: var(--green); }
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.65);
+    display: none;
+    place-items: center;
+    z-index: 1000;
+  }
+  .modal-backdrop.open { display: grid; }
+  .modal { width: 380px; max-width: 92vw; }
+  .row-actions { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+  .setting-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 12px 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .setting-row:last-child { border-bottom: none; }
+  .setting-title { font-size: 14px; font-weight: 600; }
+  .setting-hint { font-size: 12px; color: var(--text-muted); margin-top: 2px; }
+  @media (max-width: 920px) {
+    body { flex-direction: column; }
+    .sidebar { width: 100%; height: auto; position: static; flex-direction: row; align-items: center; overflow-x: auto; padding: 10px; }
+    .brand { border: none; margin: 0; padding: 0 12px 0 0; }
+    .nav { flex-direction: row; }
+    .sidebar-footer { display: none; }
+    .split-layout, .grid-2 { grid-template-columns: 1fr; }
+    .main { padding: 16px; }
+  }
+</style>
+</head>
+<body>
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-logo">ST</div>
+      <div>
+        <div class="brand-title">ST Preset Studio</div>
+        <div class="brand-sub" id="sidebarVersion">AstrBot 插件控制台</div>
+      </div>
+    </div>
+    <nav class="nav">
+      <button class="nav-btn active" data-page="overview">📊 总览</button>
+      <button class="nav-btn" data-page="presets">📜 预设管理</button>
+      <button class="nav-btn" data-page="sessions">💬 会话与角色卡</button>
+      <button class="nav-btn" data-page="preview">🧪 编译预览</button>
+      <button class="nav-btn" data-page="cleaner">🧹 清洗与正则测试</button>
+      <button class="nav-btn" data-page="settings">⚙️ 插件配置</button>
+    </nav>
+    <div class="sidebar-footer">
+      <span id="regexStatusBadge">Regex: 检查中</span>
+      <button class="btn btn-sm" id="themeToggle" title="切换亮/暗主题">🌓</button>
+    </div>
+  </aside>
+
+  <main class="main">
+    <!-- 1. Overview -->
+    <section class="page active" id="page-overview">
+      <div class="page-header">
+        <div>
+          <div class="page-title">运行总览</div>
+          <div class="page-desc">实时监控 SillyTavern 预设库、会话绑定状态与核心引擎</div>
+        </div>
+        <div class="row-actions">
+          <button class="btn" onclick="reloadPresets()">🔄 重载预设缓存</button>
+          <button class="btn btn-primary" onclick="switchPage('presets')">📜 管理预设</button>
+        </div>
+      </div>
+      <div class="kpi-grid">
+        <div class="card"><div class="kpi-label">可用预设数量</div><div class="kpi-val" id="kpiPresets">-</div><div class="kpi-sub">用户目录 + 内置目录</div></div>
+        <div class="card"><div class="kpi-label">已启用会话</div><div class="kpi-val" id="kpiActiveSessions">-</div><div class="kpi-sub" id="kpiTotalSessions">共 - 个已配置会话</div></div>
+        <div class="card"><div class="kpi-label">已绑定角色卡</div><div class="kpi-val" id="kpiCards">-</div><div class="kpi-sub">支持 PNG / JSON v2/v3</div></div>
+        <div class="card"><div class="kpi-label">正则引擎</div><div class="kpi-val" id="kpiRegex">-</div><div class="kpi-sub" id="kpiRegexSub">支持 JS 变长断言检测</div></div>
+      </div>
+      <div class="grid-2">
+        <div class="card">
+          <div style="font-weight:600;margin-bottom:10px;">快速导入预设 (.json)</div>
+          <div class="dropzone" id="quickDropzone">
+            拖拽 SillyTavern 导出的 .json 预设到此处，或点击选择文件
+            <input type="file" id="quickFileInput" accept=".json" style="display:none" />
+          </div>
+        </div>
+        <div class="card">
+          <div style="font-weight:600;margin-bottom:10px;">存储路径与运行状态</div>
+          <div class="field"><label>用户预设目录（推荐，更新不丢失）</label><input class="input" id="infoUserDir" readonly /></div>
+          <div class="field"><label>当前全局开关摘要</label><div class="row-actions" id="overviewFlags"></div></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 2. Presets -->
+    <section class="page" id="page-presets">
+      <div class="page-header">
+        <div>
+          <div class="page-title">预设管理与条目开关</div>
+          <div class="page-desc">上传、查看、按条目实时开关 prompt_order，并检查采样参数与正则诊断</div>
+        </div>
+        <div class="row-actions">
+          <button class="btn" onclick="reloadPresets()">🔄 重载</button>
+          <button class="btn btn-primary" onclick="document.getElementById('presetUploadInput').click()">⬆️ 导入 JSON 预设</button>
+          <input type="file" id="presetUploadInput" accept=".json" style="display:none" />
+        </div>
+      </div>
+      <div class="split-layout">
+        <div class="card">
+          <div class="field"><input class="input" id="presetSearch" placeholder="搜索预设名称..." oninput="renderPresetList()" /></div>
+          <div id="presetListContainer"></div>
+        </div>
+        <div class="card" id="presetDetailCard">
+          <div style="color:var(--text-muted);text-align:center;padding:40px 0;">请从左侧选择一个预设查看详情与条目开关</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. Sessions & Cards -->
+    <section class="page" id="page-sessions">
+      <div class="page-header">
+        <div>
+          <div class="page-title">会话绑定与角色卡</div>
+          <div class="page-desc">按 unified_msg_origin 独立控制每个群聊/私聊的预设开关、绑定预设与角色卡</div>
+        </div>
+        <button class="btn" onclick="loadSessions()">🔄 刷新列表</button>
+      </div>
+      <div class="card" style="margin-bottom:16px;">
+        <div style="font-weight:600;margin-bottom:10px;">新增 / 更新会话绑定</div>
+        <div style="display:grid;grid-template-columns:2fr 1.5fr auto auto;gap:10px;align-items:end;">
+          <div class="field" style="margin:0"><label>会话标识 (unified_msg_origin)</label><input class="input" id="newSessionUmo" placeholder="例如 aiocqhttp:GroupMessage:123456" /></div>
+          <div class="field" style="margin:0"><label>绑定预设</label><select class="select" id="newSessionPreset"></select></div>
+          <label style="display:flex;align-items:center;gap:6px;font-size:13px;padding-bottom:8px;"><input type="checkbox" id="newSessionEnabled" checked /> 启用</label>
+          <button class="btn btn-primary" onclick="saveNewSession()">💾 保存绑定</button>
+        </div>
+      </div>
+      <div class="card">
+        <table>
+          <thead>
+            <tr>
+              <th>会话标识 (UMO)</th>
+              <th>启用</th>
+              <th>绑定预设</th>
+              <th>角色卡</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="sessionsTbody"></tbody>
+        </table>
+      </div>
+      <input type="file" id="cardFileInput" accept=".json,.png" style="display:none" />
+    </section>
+
+    <!-- 4. Compiler Preview -->
+    <section class="page" id="page-preview">
+      <div class="page-header">
+        <div>
+          <div class="page-title">两遍宏编译与三段式切片预览</div>
+          <div class="page-desc">模拟一次真实的 on_llm_request 编译过程，实时检查宏展开与锚点包裹结果</div>
+        </div>
+        <button class="btn btn-primary" onclick="runPreview()">▶️ 运行编译预览</button>
+      </div>
+      <div class="grid-2" style="margin-bottom:16px;">
+        <div class="card">
+          <div class="field"><label>选择预设</label><select class="select" id="previewPreset"></select></div>
+          <div class="grid-2">
+            <div class="field"><label>角色名 ({{char}})</label><input class="input" id="previewChar" value="小星" /></div>
+            <div class="field"><label>用户昵称 ({{user}})</label><input class="input" id="previewUser" value="阿明" /></div>
+          </div>
+          <div class="field"><label>模拟最新用户输入 ({{lastUserMessage}})</label><input class="input" id="previewLastMsg" value="我们继续刚才的冒险吧。" /></div>
+        </div>
+        <div class="card">
+          <div class="field"><label>模拟 AstrBot 原生人格 (req.system_prompt)</label><textarea class="textarea" id="previewNativeSys" style="min-height:152px;">你是温柔细心的猫娘助手小星，说话自然生动，喜欢用轻松的口吻回应用户。</textarea></div>
+        </div>
+      </div>
+      <div class="card">
+        <div class="row-actions" style="justify-content:space-between;margin-bottom:10px;">
+          <div class="subtabs" style="margin:0;border:none;" id="previewTabs">
+            <button class="subtab active" data-ptab="wrapped_system_prompt">完整 system_prompt</button>
+            <button class="subtab" data-ptab="pre_persona">pre_persona</button>
+            <button class="subtab" data-ptab="post_persona">post_persona</button>
+            <button class="subtab" data-ptab="post_history">post_history</button>
+            <button class="subtab" data-ptab="depth_injections">@D 深度注入</button>
+          </div>
+          <div class="row-actions" id="previewStats"></div>
+        </div>
+        <div class="code-box" id="previewOutput">点击右上角「运行编译预览」查看结果...</div>
+      </div>
+    </section>
+
+    <!-- 5. Cleaner & Regex Lab -->
+    <section class="page" id="page-cleaner">
+      <div class="page-header">
+        <div>
+          <div class="page-title">响应清洗与正则脚本测试台</div>
+          <div class="page-desc">在线验证思考链/面板标签剥离、截断空回兜底，以及预设自带正则脚本的替换效果</div>
+        </div>
+        <div class="row-actions">
+          <button class="btn" onclick="fillCleanerSample()">📝 填入测试样本</button>
+          <button class="btn btn-primary" onclick="runCleanerTest()">▶️ 执行测试</button>
+        </div>
+      </div>
+      <div class="grid-2">
+        <div class="card">
+          <div class="field"><label>原始测试文本</label><textarea class="textarea" id="cleanerInput" style="min-height:220px;" placeholder="粘贴带 <thinking> / <think_nya> / <Interleaving> / <game> 的文本..."></textarea></div>
+          <div style="display:grid;grid-template-columns:1.5fr 1fr 1fr;gap:10px;">
+            <div class="field" style="margin:0"><label>同时测试预设正则（可选）</label><select class="select" id="cleanerPreset"></select></div>
+            <div class="field" style="margin:0"><label>消息角色</label><select class="select" id="cleanerRole"><option value="user">user (placement=1)</option><option value="assistant">assistant (placement=2)</option></select></div>
+            <div class="field" style="margin:0"><label>历史深度 (depth)</label><input class="input" type="number" id="cleanerDepth" value="0" min="0" /></div>
+          </div>
+        </div>
+        <div class="card">
+          <div class="row-actions" style="justify-content:space-between;margin-bottom:8px;">
+            <span style="font-weight:600;">展示层清洗结果 (clean_response)</span>
+            <span id="cleanerBadges" class="row-actions"></span>
+          </div>
+          <div class="code-box" id="cleanerOutput" style="min-height:130px;margin-bottom:14px;">等待测试...</div>
+          <div class="row-actions" style="justify-content:space-between;margin-bottom:8px;">
+            <span style="font-weight:600;">预设正则替换结果 (PromptRegexEngine)</span>
+            <span id="regexBadges" class="row-actions"></span>
+          </div>
+          <div class="code-box" id="regexOutput" style="min-height:100px;">（选择预设后将显示正则处理输出）</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 6. Settings -->
+    <section class="page" id="page-settings">
+      <div class="page-header">
+        <div>
+          <div class="page-title">插件运行时配置</div>
+          <div class="page-desc">即时调整全局开关与过滤规则（支持热生效并写回 AstrBot 配置）</div>
+        </div>
+        <button class="btn btn-primary" onclick="saveSettings()">💾 保存配置</button>
+      </div>
+      <div class="card" style="max-width:860px;">
+        <div class="setting-row">
+          <div><div class="setting-title">新会话默认启用预设</div><div class="setting-hint">控制未单独配置的群聊/私聊是否默认开启注入</div></div>
+          <label class="switch"><input type="checkbox" id="cfg_default_enabled" /><span class="slider"></span></label>
+        </div>
+        <div class="setting-row">
+          <div><div class="setting-title">启用预设自带正则脚本 (promptOnly)</div><div class="setting-hint">仅执行纯字符串替换与幂等哈希守卫，绝不执行 JS</div></div>
+          <label class="switch"><input type="checkbox" id="cfg_enable_preset_regex" /><span class="slider"></span></label>
+        </div>
+        <div class="setting-row">
+          <div><div class="setting-title">启用内存历史去噪</div><div class="setting-hint">深拷贝 req.contexts 后剥离旧轮次思考链与免责声明</div></div>
+          <label class="switch"><input type="checkbox" id="cfg_enable_history_denoise" /><span class="slider"></span></label>
+        </div>
+        <div class="setting-row">
+          <div><div class="setting-title">启用响应正文清洗</div><div class="setting-hint">在 on_llm_response(priority=100) 早执行清洗，保护下游 TTS</div></div>
+          <label class="switch"><input type="checkbox" id="cfg_enable_response_clean" /><span class="slider"></span></label>
+        </div>
+        <div class="setting-row">
+          <div><div class="setting-title">启用合成函数防截断传输（实验性）</div><div class="setting-hint">检测到外部工具或 tool_choice 锁定时自动旁路放行</div></div>
+          <label class="switch"><input type="checkbox" id="cfg_enable_synthetic_tool_transport" /><span class="slider"></span></label>
+        </div>
+        <div style="margin-top:16px;" class="grid-2">
+          <div class="field"><label>默认预设名称</label><select class="select" id="cfg_default_preset"></select></div>
+          <div class="field"><label>默认 {{char}} 角色名</label><input class="input" id="cfg_default_char_name" /></div>
+        </div>
+        <div class="field"><label>空回复兜底提示</label><input class="input" id="cfg_empty_reply_fallback" /></div>
+        <div class="field"><label>额外剥离 XML 标签（逗号分隔，不含尖括号）</label><input class="input" id="cfg_extra_strip_tags" placeholder="例如 custom_panel, debug_box" /></div>
+        <div class="field"><label>额外后台任务放行关键词（逗号分隔）</label><input class="input" id="cfg_extra_bypass_keywords" placeholder="例如 classify_intent, extract_tags" /></div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Auth Modal -->
+  <div class="modal-backdrop" id="authModal">
+    <div class="card modal">
+      <div style="font-size:17px;font-weight:700;margin-bottom:6px;">🔐 需要访问口令</div>
+      <div style="font-size:12px;color:var(--text-muted);margin-bottom:14px;">管理员已开启 webui_token 保护，请输入口令解锁控制台。</div>
+      <div class="field"><input class="input" type="password" id="authTokenInput" placeholder="输入 WebUI Token..." /></div>
+      <button class="btn btn-primary" style="width:100%;justify-content:center;" onclick="submitToken()">解锁进入</button>
+    </div>
+  </div>
+
+  <div class="toast-wrap" id="toastWrap"></div>
+
+<script>
+const state = {
+  presets: [],
+  selectedPreset: null,
+  presetDetail: null,
+  detailTab: 'entries',
+  previewData: null,
+  previewTab: 'wrapped_system_prompt',
+  cardUploadUmo: null,
+  token: localStorage.getItem('st_preset_token') || '',
+};
+
+function toast(msg, type = 'info') {
+  const wrap = document.getElementById('toastWrap');
+  const el = document.createElement('div');
+  el.className = 'toast ' + (type === 'error' ? 'err' : type === 'ok' ? 'ok' : '');
+  el.textContent = msg;
+  wrap.appendChild(el);
+  setTimeout(() => el.remove(), 3600);
+}
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+async function api(path, opts = {}) {
+  const headers = Object.assign({ 'Content-Type': 'application/json' }, opts.headers || {});
+  if (state.token) headers['Authorization'] = 'Bearer ' + state.token;
+  const res = await fetch(path, Object.assign({}, opts, { headers }));
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 401) {
+    document.getElementById('authModal').classList.add('open');
+    throw new Error(data.error || '需要认证');
+  }
+  if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+  return data;
+}
+
+function switchPage(pageId) {
+  document.querySelectorAll('.nav-btn').forEach(b => b.classList.toggle('active', b.dataset.page === pageId));
+  document.querySelectorAll('.page').forEach(p => p.classList.toggle('active', p.id === 'page-' + pageId));
+  if (pageId === 'overview') loadOverview();
+  if (pageId === 'presets') loadPresets();
+  if (pageId === 'sessions') loadSessions();
+  if (pageId === 'settings') loadSettings();
+}
+
+document.querySelectorAll('.nav-btn').forEach(btn => {
+  btn.addEventListener('click', () => switchPage(btn.dataset.page));
+});
+
+// Theme toggle
+const savedTheme = localStorage.getItem('st_preset_theme') || 'dark';
+document.documentElement.setAttribute('data-theme', savedTheme);
+document.getElementById('themeToggle').addEventListener('click', () => {
+  const next = document.documentElement.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
+  document.documentElement.setAttribute('data-theme', next);
+  localStorage.setItem('st_preset_theme', next);
+});
+
+// Auth
+async function submitToken() {
+  state.token = document.getElementById('authTokenInput').value.trim();
+  localStorage.setItem('st_preset_token', state.token);
+  try {
+    const st = await api('/api/auth/status');
+    if (st.authenticated) {
+      document.getElementById('authModal').classList.remove('open');
+      toast('认证成功', 'ok');
+      await initApp();
+    } else {
+      toast('口令不正确', 'error');
+    }
+  } catch (e) { toast(e.message, 'error'); }
+}
+
+// Overview
+async function loadOverview() {
+  try {
+    const d = await api('/api/overview');
+    document.getElementById('sidebarVersion').textContent = 'AstrBot 插件 v' + d.version;
+    document.getElementById('kpiPresets').textContent = d.preset_count;
+    document.getElementById('kpiActiveSessions').textContent = d.active_session_count;
+    document.getElementById('kpiTotalSessions').textContent = `共 ${d.session_count} 个已配置会话`;
+    document.getElementById('kpiCards').textContent = d.card_count;
+    document.getElementById('kpiRegex').textContent = d.using_regex_module ? 'regex (完整)' : 'stdlib re';
+    document.getElementById('kpiRegexSub').textContent = d.using_regex_module ? '支持 JS 变长断言' : '未装 regex，退回标准库 re';
+    document.getElementById('regexStatusBadge').textContent = d.using_regex_module ? 'Regex: 完整模式' : 'Regex: 标准库';
+    document.getElementById('infoUserDir').value = d.user_presets_dir;
+    const cfg = d.config || {};
+    const flags = [
+      ['预设正则', cfg.enable_preset_regex],
+      ['历史去噪', cfg.enable_history_denoise],
+      ['响应清洗', cfg.enable_response_clean],
+      ['合成函数防截断', cfg.enable_synthetic_tool_transport],
+    ];
+    document.getElementById('overviewFlags').innerHTML = flags.map(([k, v]) =>
+      `<span class="badge ${v ? 'badge-green' : ''}">${esc(k)}: ${v ? '开' : '关'}</span>`
+    ).join('');
+  } catch (e) { toast(e.message, 'error'); }
+}
+
+// Presets
+async function loadPresets() {
+  try {
+    const d = await api('/api/presets');
+    state.presets = d.presets || [];
+    populatePresetSelects();
+    renderPresetList();
+    if (state.selectedPreset && state.presets.some(p => p.name === state.selectedPreset)) {
+      await selectPreset(state.selectedPreset);
+    } else if (state.presets.length > 0 && !state.selectedPreset) {
+      await selectPreset(state.presets[0].name);
+    }
+  } catch (e) { toast(e.message, 'error'); }
+}
+
+function populatePresetSelects() {
+  const names = state.presets.map(p => p.name);
+  const fill = (id, emptyLabel) => {
+    const sel = document.getElementById(id);
+    if (!sel) return;
+    const prev = sel.value;
+    sel.innerHTML = (emptyLabel ? `<option value="">${esc(emptyLabel)}</option>` : '') +
+      names.map(n => `<option value="${esc(n)}">${esc(n)}</option>`).join('');
+    if (prev && names.includes(prev)) sel.value = prev;
+  };
+  fill('newSessionPreset', '（不指定 / 使用默认）');
+  fill('previewPreset', names.length ? '' : '（暂无可用预设）');
+  fill('cleanerPreset', '不测试预设正则');
+  fill('cfg_default_preset', '（未设置）');
+}
+
+function renderPresetList() {
+  const q = (document.getElementById('presetSearch')?.value || '').trim().toLowerCase();
+  const list = state.presets.filter(p => !q || p.name.toLowerCase().includes(q));
+  const box = document.getElementById('presetListContainer');
+  if (!list.length) {
+    box.innerHTML = '<div style="color:var(--text-muted);font-size:13px;text-align:center;padding:24px 0;">暂无匹配预设，点击右上角导入 .json</div>';
+    return;
+  }
+  box.innerHTML = list.map(p => `
+    <div class="preset-item ${state.selectedPreset === p.name ? 'active' : ''}" onclick="selectPreset('${esc(p.name)}')">
+      <div class="preset-item-head">
+        <span class="preset-name">${esc(p.name)}</span>
+        <span class="badge ${p.source === 'user' ? 'badge-accent' : ''}">${p.source === 'user' ? '用户' : '内置'}</span>
+      </div>
+      <div class="preset-meta">
+        ${p.parse_error ? `<span class="badge badge-red">解析失败</span>` : `
+          <span>条目 ${p.enabled_count}</span>
+          <span>正则 ${p.regex_count}</span>
+          <span>宏 ${p.variables_count}</span>
+          <span>${(p.size_bytes / 1024).toFixed(1)} KB</span>
+        `}
+      </div>
+    </div>
+  `).join('');
+}
+
+async function selectPreset(name) {
+  state.selectedPreset = name;
+  renderPresetList();
+  try {
+    state.presetDetail = await api('/api/presets/' + encodeURIComponent(name));
+    renderPresetDetail();
+  } catch (e) { toast(e.message, 'error'); }
+}
+
+function renderPresetDetail() {
+  const d = state.presetDetail;
+  const card = document.getElementById('presetDetailCard');
+  if (!d) return;
+  card.innerHTML = `
+    <div class="page-header" style="margin-bottom:12px;">
+      <div>
+        <div style="font-size:18px;font-weight:700;">${esc(d.name)}</div>
+        <div style="font-size:12px;color:var(--text-muted);margin-top:2px;">
+          prompt_order=${esc(d.character_id)} · 启用条目 ${d.enabled_count} · 宏变量 ${Object.keys(d.variables || {}).length} · 正则 ${(d.regex_scripts || []).length}
+        </div>
+      </div>
+      <div class="row-actions">
+        <button class="btn btn-sm" onclick="jumpToPreview('${esc(d.name)}')">🧪 预览编译</button>
+        ${d.source === 'user' ? `<button class="btn btn-sm btn-danger" onclick="deletePreset('${esc(d.name)}')">🗑 删除</button>` : ''}
+      </div>
+    </div>
+    <div class="subtabs">
+      <button class="subtab ${state.detailTab==='entries'?'active':''}" onclick="setDetailTab('entries')">条目开关 (${d.entries.length})</button>
+      <button class="subtab ${state.detailTab==='sampling'?'active':''}" onclick="setDetailTab('sampling')">采样参数 (${Object.keys(d.sampling||{}).length})</button>
+      <button class="subtab ${state.detailTab==='regex'?'active':''}" onclick="setDetailTab('regex')">正则脚本 (${(d.regex_scripts||[]).length})</button>
+      <button class="subtab ${state.detailTab==='vars'?'active':''}" onclick="setDetailTab('vars')">宏变量 (${Object.keys(d.variables||{}).length})</button>
+    </div>
+    <div id="presetDetailBody"></div>
+  `;
+  const body = document.getElementById('presetDetailBody');
+  if (state.detailTab === 'entries') {
+    body.innerHTML = `
+      <div class="field"><input class="input" id="entrySearch" placeholder="按名称或 identifier 筛选条目..." oninput="renderEntriesList()" /></div>
+      <div id="entriesList"></div>
+    `;
+    renderEntriesList();
+  } else if (state.detailTab === 'sampling') {
+    const entries = Object.entries(d.sampling || {});
+    body.innerHTML = `
+      <div class="row-actions" style="margin-bottom:12px;">
+        <button class="btn btn-primary btn-sm" onclick="applySamplingParams('${esc(d.name)}')">⚡ 写入当前提供商 custom_extra_body</button>
+        <button class="btn btn-sm" onclick="restoreSamplingParams()">↩️ 恢复提供商备份</button>
+      </div>
+      ${entries.length ? `<table><thead><tr><th>参数名</th><th>预设值</th></tr></thead><tbody>
+        ${entries.map(([k, v]) => `<tr><td><code>${esc(k)}</code></td><td>${esc(v)}</td></tr>`).join('')}
+      </tbody></table>` : '<div style="color:var(--text-muted);font-size:13px;">该预设未声明采样参数</div>'}
+    `;
+  } else if (state.detailTab === 'regex') {
+    const diagHtml = (d.regex_diagnostics || []).length
+      ? `<div class="card" style="border-color:var(--amber);background:var(--amber-soft);margin-bottom:12px;font-size:12px;">⚠️ 编译诊断：${esc(d.regex_diagnostics.join('；'))}</div>`
+      : '';
+    const rows = d.regex_scripts || [];
+    body.innerHTML = diagHtml + (rows.length ? rows.map(r => `
+      <div class="entry-row">
+        <div class="entry-head">
+          <div class="entry-title">
+            <span>${esc(r.name)}</span>
+            <span class="badge ${r.compiled_ok ? 'badge-green' : r.disabled ? '' : 'badge-amber'}">${r.disabled ? '已禁用' : r.compiled_ok ? '生效' : (r.affects_prompt ? '编译失败' : '仅前端')}</span>
+            <span class="badge">placement: ${esc((r.placement||[]).join(','))}</span>
+            ${r.min_depth !== null || r.max_depth !== null ? `<span class="badge">depth: ${esc(r.min_depth ?? 0)}~${esc(r.max_depth ?? '∞')}</span>` : ''}
+          </div>
+        </div>
+        <div style="font-family:var(--mono);font-size:12px;color:var(--text-muted);margin-top:6px;">
+          <div>find: ${esc(r.find)}</div>
+          <div>repl: ${esc(r.replace)}</div>
+        </div>
+      </div>
+    `).join('') : '<div style="color:var(--text-muted);font-size:13px;">该预设不含 extensions.regex_scripts</div>');
+  } else if (state.detailTab === 'vars') {
+    const vars = Object.entries(d.variables || {});
+    body.innerHTML = vars.length
+      ? `<table><thead><tr><th>变量名 ({{getvar::...}})</th><th>值</th></tr></thead><tbody>
+          ${vars.map(([k, v]) => `<tr><td><code>${esc(k)}</code></td><td style="font-family:var(--mono);font-size:12px;word-break:break-all;">${esc(v)}</td></tr>`).join('')}
+        </tbody></table>`
+      : '<div style="color:var(--text-muted);font-size:13px;">未提取到 {{setvar}} 宏变量</div>';
+  }
+}
+
+function setDetailTab(tab) {
+  state.detailTab = tab;
+  renderPresetDetail();
+}
+
+function renderEntriesList() {
+  const d = state.presetDetail;
+  if (!d) return;
+  const q = (document.getElementById('entrySearch')?.value || '').trim().toLowerCase();
+  const list = d.entries.filter(e => !q || e.name.toLowerCase().includes(q) || e.identifier.toLowerCase().includes(q));
+  const segLabel = {
+    pre_persona: 'pre_persona',
+    post_persona: 'post_persona',
+    post_history: 'post_history',
+    anchor_char: '锚点: charDescription',
+    anchor_history: '锚点: chatHistory',
+  };
+  document.getElementById('entriesList').innerHTML = list.map((e, i) => {
+    const isAnchor = e.segment === 'anchor_char' || e.segment === 'anchor_history';
+    return `
+      <div class="entry-row ${isAnchor ? 'anchor' : ''}">
+        <div class="entry-head">
+          <div class="entry-title">
+            <span class="badge ${isAnchor ? 'badge-accent' : e.segment.startsWith('depth@') ? 'badge-amber' : ''}">${esc(segLabel[e.segment] || e.segment)}</span>
+            <span>${esc(e.name)}</span>
+            <span style="font-size:11px;color:var(--text-muted);font-weight:400;">${esc(e.role)} · ${e.content_length} 字</span>
+          </div>
+          <div class="row-actions">
+            ${e.content_length ? `<button class="btn btn-sm" onclick="toggleEntryPreview('ep_${i}')">查看内容</button>` : ''}
+            <label class="switch" title="切换启用状态">
+              <input type="checkbox" ${e.enabled ? 'checked' : ''} onchange="toggleEntry('${esc(d.name)}','${esc(e.identifier)}',this.checked)" />
+              <span class="slider"></span>
+            </label>
+          </div>
+        </div>
+        ${e.content_length ? `<div class="entry-content" id="ep_${i}">${esc(e.content_preview)}${e.content_length > 400 ? '\n... (已截断预览)' : ''}</div>` : ''}
+      </div>
+    `;
+  }).join('');
+}
+
+function toggleEntryPreview(id) {
+  const el = document.getElementById(id);
+  if (el) el.classList.toggle('open');
+}
+
+async function toggleEntry(presetName, identifier, enabled) {
+  try {
+    const res = await api('/api/presets/' + encodeURIComponent(presetName) + '/toggle-entry', {
+      method: 'POST',
+      body: JSON.stringify({ identifier, enabled }),
+    });
+    toast(`已${enabled ? '启用' : '关闭'}条目（当前启用 ${res.enabled_count} 项）`, 'ok');
+    await loadPresets();
+  } catch (e) {
+    toast(e.message, 'error');
+    await selectPreset(presetName);
+  }
+}
+
+async function deletePreset(name) {
+  if (!confirm(`确认删除用户预设「${name}」？`)) return;
+  try {
+    await api('/api/presets/' + encodeURIComponent(name), { method: 'DELETE' });
+    state.selectedPreset = null;
+    state.presetDetail = null;
+    document.getElementById('presetDetailCard').innerHTML = '<div style="color:var(--text-muted);text-align:center;padding:40px 0;">已删除，请选择其他预设</div>';
+    toast('已删除预设：' + name, 'ok');
+    await loadPresets();
+  } catch (e) { toast(e.message, 'error'); }
+}
+
+async function reloadPresets() {
+  try {
+    const d = await api('/api/presets/reload', { method: 'POST' });
+    toast(`已重载缓存，发现 ${d.count} 个预设`, 'ok');
+    await loadOverview();
+    await loadPresets();
+  } catch (e) { toast(e.message, 'error'); }
+}
+
+async function handlePresetFileUpload(file) {
+  if (!file) return;
+  try {
+    const text = await file.text();
+    const res = await api('/api/presets/upload', {
+      method: 'POST',
+      body: JSON.stringify({ filename: file.name, content: text }),
+    });
+    toast(`预设「${res.name}」导入成功`, 'ok');
+    state.selectedPreset = res.name;
+    await loadOverview();
+    await loadPresets();
+  } catch (e) { toast('导入失败：' + e.message, 'error'); }
+}
+
+// Dropzone & file inputs
+const qdz = document.getElementById('quickDropzone');
+const qfi = document.getElementById('quickFileInput');
+qdz.addEventListener('click', () => qfi.click());
+qdz.addEventListener('dragover', e => { e.preventDefault(); qdz.classList.add('drag'); });
+qdz.addEventListener('dragleave', () => qdz.classList.remove('drag'));
+qdz.addEventListener('drop', e => {
+  e.preventDefault();
+  qdz.classList.remove('drag');
+  handlePresetFileUpload(e.dataTransfer.files[0]);
+});
+qfi.addEventListener('change', e => { handlePresetFileUpload(e.target.files[0]); e.target.value = ''; });
+document.getElementById('presetUploadInput').addEventListener('change', e => {
+  handlePresetFileUpload(e.target.files[0]);
+  e.target.value = '';
+});
+
+// Sampling params
+async function applySamplingParams(presetName) {
+  try {
+    const res = await api('/api/params/apply', { method: 'POST', body: JSON.stringify({ preset_name: presetName }) });
+    toast(res.message, 'ok');
+  } catch (e) { toast(e.message, 'error'); }
+}
+async function restoreSamplingParams() {
+  try {
+    const res = await api('/api/params/restore', { method: 'POST', body: JSON.stringify({}) });
+    toast(res.message, 'ok');
+  } catch (e) { toast(e.message, 'error'); }
+}
+
+// Sessions & Cards
+async function loadSessions() {
+  try {
+    const d = await api('/api/sessions');
+    const rows = d.sessions || [];
+    const tbody = document.getElementById('sessionsTbody');
+    if (!rows.length) {
+      tbody.innerHTML = '<tr><td colspan="5" style="text-align:center;color:var(--text-muted);padding:24px;">暂无已配置会话，可在上方新增或直接在 QQ 中使用 /stpreset use</td></tr>';
+      return;
+    }
+    const presetOpts = (cur) => `<option value="">（使用默认）</option>` +
+      state.presets.map(p => `<option value="${esc(p.name)}" ${p.name === cur ? 'selected' : ''}>${esc(p.name)}</option>`).join('');
+    tbody.innerHTML = rows.map(r => `
+      <tr>
+        <td><code>${esc(r.umo)}</code></td>
+        <td>
+          <label class="switch">
+            <input type="checkbox" ${r.enabled ? 'checked' : ''} onchange="updateSessionRow('${esc(r.umo)}', this.checked, '${esc(r.preset_name)}')" />
+            <span class="slider"></span>
+          </label>
+        </td>
+        <td>
+          <select class="select" style="max-width:240px;" onchange="updateSessionRow('${esc(r.umo)}', ${r.enabled}, this.value)">
+            ${presetOpts(r.preset_name)}
+          </select>
+        </td>
+        <td>
+          ${r.card ? `<span class="badge badge-green">${esc(r.card.name || '已绑定角色卡')}</span>` : '<span style="color:var(--text-muted);font-size:12px;">未绑定</span>'}
+        </td>
+        <td>
+          <div class="row-actions">
+            <button class="btn btn-sm" onclick="triggerCardUpload('${esc(r.umo)}')">🃏 绑定卡</button>
+            ${r.card ? `<button class="btn btn-sm" onclick="clearCard('${esc(r.umo)}')">清卡</button>` : ''}
+            <button class="btn btn-sm btn-danger" onclick="deleteSession('${esc(r.umo)}')">删除</button>
+          </div>
+        </td>
+      </tr>
+    `).join('');
+  } catch (e) { toast(e.message, 'error'); }
+}
+
+async function saveNewSession() {
+  const umo = document.getElementById('newSessionUmo').value.trim();
+  const preset_name = document.getElementById('newSessionPreset').value;
+  const enabled = document.getElementById('newSessionEnabled').checked;
+  if (!umo) return toast('请填写会话标识 (UMO)', 'error');
+  try {
+    await api('/api/sessions', { method: 'POST', body: JSON.stringify({ umo, preset_name, enabled }) });
+    document.getElementById('newSessionUmo').value = '';
+    toast('会话绑定已保存', 'ok');
+    await loadSessions();
+  } catch (e) { toast(e.message, 'error'); }
+}
+
+async function updateSessionRow(umo, enabled, preset_name) {
+  try {
+    await api('/api/sessions', { method: 'POST', body: JSON.stringify({ umo, enabled, preset_name }) });
+    toast('已更新会话设置', 'ok');
+    await loadSessions();
+  } catch (e) { toast(e.message, 'error'); }
+}
+
+async function deleteSession(umo) {
+  if (!confirm(`确认移除会话 ${umo} 的独立配置？`)) return;
+  try {
+    await api('/api/sessions/' + encodeURIComponent(umo), { method: 'DELETE' });
+    toast('已移除会话独立配置', 'ok');
+    await loadSessions();
+  } catch (e) { toast(e.message, 'error'); }
+}
+
+function triggerCardUpload(umo) {
+  state.cardUploadUmo = umo;
+  document.getElementById('cardFileInput').click();
+}
+document.getElementById('cardFileInput').addEventListener('change', async e => {
+  const file = e.target.files[0];
+  e.target.value = '';
+  if (!file || !state.cardUploadUmo) return;
+  const buf = await file.arrayBuffer();
+  const bytes = new Uint8Array(buf);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  const b64 = btoa(bin);
+  try {
+    const res = await api('/api/cards/upload', {
+      method: 'POST',
+      body: JSON.stringify({ umo: state.cardUploadUmo, filename: file.name, content_base64: b64 }),
+    });
+    toast(`角色卡「${res.card.name || file.name}」绑定成功`, 'ok');
+    await loadSessions();
+  } catch (err) { toast('角色卡导入失败：' + err.message, 'error'); }
+});
+
+async function clearCard(umo) {
+  try {
+    await api('/api/cards/' + encodeURIComponent(umo), { method: 'DELETE' });
+    toast('已清除该会话角色卡', 'ok');
+    await loadSessions();
+  } catch (e) { toast(e.message, 'error'); }
+}
+
+// Compiler Preview
+function jumpToPreview(name) {
+  switchPage('preview');
+  document.getElementById('previewPreset').value = name;
+  runPreview();
+}
+
+document.querySelectorAll('#previewTabs .subtab').forEach(btn => {
+  btn.addEventListener('click', () => {
+    state.previewTab = btn.dataset.ptab;
+    document.querySelectorAll('#previewTabs .subtab').forEach(b => b.classList.toggle('active', b === btn));
+    renderPreviewOutput();
+  });
+});
+
+async function runPreview() {
+  const name = document.getElementById('previewPreset').value;
+  if (!name) return toast('请先选择预设', 'error');
+  try {
+    state.previewData = await api('/api/presets/' + encodeURIComponent(name) + '/preview', {
+      method: 'POST',
+      body: JSON.stringify({
+        char_name: document.getElementById('previewChar').value,
+        user_name: document.getElementById('previewUser').value,
+        last_user_message: document.getElementById('previewLastMsg').value,
+        native_system_prompt: document.getElementById('previewNativeSys').value,
+      }),
+    });
+    const st = state.previewData.stats;
+    document.getElementById('previewStats').innerHTML = `
+      <span class="badge badge-accent">System: ${st.total_system_chars} 字</span>
+      <span class="badge">PostHist: ${st.post_history_chars} 字</span>
+      <span class="badge">@D 注入: ${st.depth_injections_count} 条</span>
+    `;
+    renderPreviewOutput();
+    toast('编译预览完成', 'ok');
+  } catch (e) { toast(e.message, 'error'); }
+}
+
+function renderPreviewOutput() {
+  const box = document.getElementById('previewOutput');
+  if (!state.previewData) return;
+  const val = state.previewData[state.previewTab];
+  if (state.previewTab === 'depth_injections') {
+    box.textContent = (val && val.length) ? JSON.stringify(val, null, 2) : '（该预设无 @D 深度注入条目）';
+  } else {
+    box.textContent = val || '（该分段为空）';
+  }
+}
+
+// Cleaner & Regex Lab
+function fillCleanerSample() {
+  document.getElementById('cleanerInput').value =
+    `<thinking>先构思一下回复的语气和细节...</thinking>\n` +
+    `<think_nya>猫猫思考中</think_nya>\n` +
+    `<game>晚风轻轻吹过阳台，她转过身对你笑了笑：“这么晚还没休息呀？”</game>\n` +
+    `<disclaimer>以上内容纯属虚构。</disclaimer><options>1. 递上热茶 2. 聊聊今天</options>`;
+}
+
+async function runCleanerTest() {
+  try {
+    const res = await api('/api/tools/test-cleaner', {
+      method: 'POST',
+      body: JSON.stringify({
+        text: document.getElementById('cleanerInput').value,
+        preset_name: document.getElementById('cleanerPreset').value,
+        role: document.getElementById('cleanerRole').value,
+        depth: parseInt(document.getElementById('cleanerDepth').value || '0', 10),
+      }),
+    });
+    document.getElementById('cleanerOutput').textContent = res.cleaned_text;
+    document.getElementById('cleanerBadges').innerHTML = `
+      <span class="badge">原长 ${res.raw_length} → 现长 ${res.cleaned_length}</span>
+      ${res.fallback_triggered ? '<span class="badge badge-amber">触发空回兜底</span>' : '<span class="badge badge-green">正文正常</span>'}
+    `;
+    if (res.regex_output !== undefined) {
+      document.getElementById('regexOutput').textContent = res.regex_output;
+      document.getElementById('regexBadges').innerHTML = res.regex_changed
+        ? '<span class="badge badge-accent">已触发正则替换</span>'
+        : '<span class="badge">无匹配变化</span>';
+    } else {
+      document.getElementById('regexOutput').textContent = '（未选择预设，仅测试展示层清洗）';
+      document.getElementById('regexBadges').innerHTML = '';
+    }
+  } catch (e) { toast(e.message, 'error'); }
+}
+
+// Settings
+async function loadSettings() {
+  try {
+    const c = await api('/api/config');
+    document.getElementById('cfg_default_enabled').checked = !!c.default_enabled;
+    document.getElementById('cfg_enable_preset_regex').checked = !!c.enable_preset_regex;
+    document.getElementById('cfg_enable_history_denoise').checked = !!c.enable_history_denoise;
+    document.getElementById('cfg_enable_response_clean').checked = !!c.enable_response_clean;
+    document.getElementById('cfg_enable_synthetic_tool_transport').checked = !!c.enable_synthetic_tool_transport;
+    document.getElementById('cfg_default_preset').value = c.default_preset || '';
+    document.getElementById('cfg_default_char_name').value = c.default_char_name || 'Assistant';
+    document.getElementById('cfg_empty_reply_fallback').value = c.empty_reply_fallback || '';
+    document.getElementById('cfg_extra_strip_tags').value = (c.extra_strip_tags || []).join(', ');
+    document.getElementById('cfg_extra_bypass_keywords').value = (c.extra_bypass_keywords || []).join(', ');
+  } catch (e) { toast(e.message, 'error'); }
+}
+
+async function saveSettings() {
+  try {
+    const res = await api('/api/config', {
+      method: 'POST',
+      body: JSON.stringify({
+        default_enabled: document.getElementById('cfg_default_enabled').checked,
+        enable_preset_regex: document.getElementById('cfg_enable_preset_regex').checked,
+        enable_history_denoise: document.getElementById('cfg_enable_history_denoise').checked,
+        enable_response_clean: document.getElementById('cfg_enable_response_clean').checked,
+        enable_synthetic_tool_transport: document.getElementById('cfg_enable_synthetic_tool_transport').checked,
+        default_preset: document.getElementById('cfg_default_preset').value,
+        default_char_name: document.getElementById('cfg_default_char_name').value,
+        empty_reply_fallback: document.getElementById('cfg_empty_reply_fallback').value,
+        extra_strip_tags: document.getElementById('cfg_extra_strip_tags').value,
+        extra_bypass_keywords: document.getElementById('cfg_extra_bypass_keywords').value,
+      }),
+    });
+    toast(res.saved_to_disk ? '配置已保存并持久化' : '配置已热生效（当前运行环境为内存配置）', 'ok');
+  } catch (e) { toast(e.message, 'error'); }
+}
+
+async function initApp() {
+  const auth = await fetch('/api/auth/status', {
+    headers: state.token ? { 'Authorization': 'Bearer ' + state.token } : {}
+  }).then(r => r.json()).catch(() => ({ auth_required: false, authenticated: true }));
+  if (auth.auth_required && !auth.authenticated) {
+    document.getElementById('authModal').classList.add('open');
+    return;
+  }
+  await loadOverview();
+  await loadPresets();
+}
+
+initApp();
+</script>
+</body>
+</html>

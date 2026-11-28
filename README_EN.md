@@ -25,6 +25,12 @@ TTS plugins.
 Offline compile tests pass (**21/21**) against three real presets:
 **Kemini Dramatron v3.1**, **Meowssiah 2.1.7**, **Ny-Gemini 1.4.5**.
 
+## 🖥 WebUI Console (new in v2.2.0)
+
+The plugin ships an embedded async WebUI console (built on AstrBot's native `aiohttp`, zero CDN dependencies) at `http://127.0.0.1:6186` by default — preset CRUD, per-entry toggle editing, three-segment preview, session/card management, cleaner & regex sandbox, runtime config and sampling-param apply/restore. Manage via `/stpreset webui`.
+
+> When binding to a non-loopback address (e.g. `0.0.0.0`) without `webui_token`, the plugin auto-generates a random token and prints it to the AstrBot log. Set your own `webui_token` or enable `webui_allow_no_token` to override.
+
 ## ✨ Features
 
 ### 1. Preset compiler (`core/compiler.py`)

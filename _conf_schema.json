@@ -1,8 +1,32 @@
 {
+  "webui_enabled": {
+    "description": "启用插件可视化 WebUI",
+    "type": "bool",
+    "hint": "开启后将随插件启动独立的可视化管理后台，支持预设上传、条目开关编辑、会话与角色卡管理、编译预览与正则/清洗测试。",
+    "default": true
+  },
+  "webui_host": {
+    "description": "WebUI 监听地址",
+    "type": "string",
+    "hint": "本地访问保持 127.0.0.1；如需远程浏览器访问请改为 0.0.0.0 并强烈建议设置 webui_token。",
+    "default": "127.0.0.1"
+  },
+  "webui_port": {
+    "description": "WebUI 监听端口",
+    "type": "int",
+    "hint": "默认 6186（避开 AstrBot 默认的 6185 端口）。修改后重载插件生效。",
+    "default": 6186
+  },
+  "webui_token": {
+    "description": "WebUI 访问口令（可选）",
+    "type": "string",
+    "hint": "留空则免登录；设置后所有 /api/* 接口需输入该口令方可访问（公网监听 0.0.0.0 时强烈建议设置）。",
+    "default": ""
+  },
   "default_enabled": {
     "description": "新会话默认启用预设",
     "type": "bool",
-    "hint": "控制未单独配置的群聊/私聊是否默认开启 SillyTavern 预设注入（建议按需通过 /stpreset toggle 开启）。",
+    "hint": "控制未单独配置的群聊/私聊是否默认开启 SillyTavern 预设注入（建议按需通过 /stpreset toggle 或 WebUI 开启）。",
     "default": false
   },
   "enable_preset_regex": {
@@ -58,5 +82,11 @@
     "type": "list",
     "hint": "若请求提示词包含这些关键词（不区分大小写），将视为后台静默任务直接放行，不注入 RP 预设。",
     "default": []
+  },
+  "webui_allow_no_token": {
+    "description": "允许 WebUI 无口令暴露（危险）",
+    "type": "bool",
+    "hint": "仅当明确知晓风险时开启：非回环绑定 + 空口令 + 此开关 = 任何能访问该端口的人都可修改预设/会话/采样参数。默认关闭（自动生成随机口令并打印在日志）。",
+    "default": false
   }
 }

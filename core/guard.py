@@ -88,6 +88,30 @@ class SessionStateManager:
             preset_name=self.default_preset,
         )
 
+    def list_all(self) -> dict[str, SessionConfig]:
+        """Return a shallow copy of all explicitly stored per-session configs."""
+        return {
+            umo: SessionConfig(enabled=cfg.enabled, preset_name=cfg.preset_name)
+            for umo, cfg in self._sessions.items()
+        }
+
+    def set_session(self, umo: str, *, enabled: bool, preset_name: str) -> SessionConfig:
+        """Create or update both enabled and preset_name for a session atomically."""
+        self._sessions[umo] = SessionConfig(
+            enabled=bool(enabled),
+            preset_name=str(preset_name or "").strip(),
+        )
+        self._save()
+        return self.get(umo)
+
+    def delete(self, umo: str) -> bool:
+        """Remove a stored per-session override so it falls back to global defaults."""
+        if umo in self._sessions:
+            self._sessions.pop(umo, None)
+            self._save()
+            return True
+        return False
+
     def set_enabled(self, umo: str, enabled: bool) -> SessionConfig:
         """Persist enabled state for a session."""
         current = self._sessions.get(

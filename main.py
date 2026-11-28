@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from .core.store import JsonStore, extract_card_from_json, safe_name
+from .webui.server import WebUIServer
 
 from .core.cleaner import DEFAULT_EMPTY_FALLBACK, clean_response, denoise_contexts
 from .core.compiler import PresetCompiler
@@ -137,7 +138,7 @@ def _resolve_data_dir() -> Path:
     "astrbot_plugin_st_preset",
     "guozichaolh",
     "无缝迁移 SillyTavern (酒馆) .json 预设并与 AstrBot 原生人格非破坏性融合",
-    "2.1.0",
+    "2.2.0",
 )
 class STPresetPlugin(Star):
     """AstrBot plugin for SillyTavern preset migration and non-destructive persona fusion."""
@@ -173,6 +174,49 @@ class STPresetPlugin(Star):
         self._turn_injected_sessions: dict[str, bool] = {}
         self._preset_index: dict[str, Path] = {}
         self._refresh_preset_index()
+        self._webui_server: WebUIServer | None = None
+
+    async def initialize(self) -> None:
+        """AstrBot 异步初始化钩子：按配置启动插件独立 WebUI 服务。"""
+        if not bool(self.config.get("webui_enabled", True)):
+            return
+        host = str(self.config.get("webui_host", "127.0.0.1") or "127.0.0.1").strip()
+        try:
+            port = int(self.config.get("webui_port", 6186) or 6186)
+        except (TypeError, ValueError):
+            port = 6186
+        token = str(self.config.get("webui_token", "") or "").strip()
+        # 公网防护：绑定非回环地址且未设口令时，自动生成随机口令（除非显式允许），
+        # 避免公网服务器上控制台裸奔（可改配置/预设/会话/采样参数）。
+        loopback = host in ("127.0.0.1", "::1", "localhost")
+        if not loopback and not token and not bool(
+            self.config.get("webui_allow_no_token", False)
+        ):
+            import secrets
+
+            token = secrets.token_urlsafe(16)
+            logger.warning(
+                f"[st_preset] WebUI 绑定在非回环地址 {host} 且未设置 webui_token，"
+                f"已自动生成随机口令：{token}（请在日志中查看；或在配置中固定 webui_token，"
+                f"确知风险可开启 webui_allow_no_token）"
+            )
+        try:
+            self._webui_server = WebUIServer(self, host=host, port=port, token=token)
+            url = await self._webui_server.start()
+            logger.info(f"[st_preset] WebUI 已启动：{url} (监听 {host}:{self._webui_server.actual_port})")
+        except Exception as exc:
+            logger.error(f"[st_preset] WebUI 启动失败（不影响插件核心功能）：{exc}")
+            self._webui_server = None
+
+    async def terminate(self) -> None:
+        """AstrBot 卸载/重载钩子：优雅关闭 WebUI 释放端口，防止热重载冲突。"""
+        if self._webui_server is not None:
+            try:
+                await self._webui_server.stop()
+                logger.info("[st_preset] WebUI 已优雅关闭")
+            except Exception as exc:
+                logger.warning(f"[st_preset] WebUI 关闭异常：{exc}")
+            self._webui_server = None
 
     def _refresh_preset_index(self) -> dict[str, Path]:
         """Scan both plugin presets/ and data/presets/ (data/ overrides on name collision)."""
@@ -572,7 +616,8 @@ class STPresetPlugin(Star):
             "/stpreset reload           重扫预设目录\n"
             "/stpreset import [链接]    导入预设（发链接或之后发 JSON 文件）\n"
             "/stpreset card             发送角色卡(JSON/PNG)绑定本会话\n"
-            "/stpreset params [apply|restore] 采样参数查看/写入/恢复（管理员）"
+            "/stpreset params [apply|restore] 采样参数查看/写入/恢复（管理员）\n"
+            "/stpreset webui            查看可视化 WebUI 状态与访问地址"
         )
 
     @stpreset.command("list")
@@ -755,6 +800,24 @@ class STPresetPlugin(Star):
             f"- 合成函数防截断：{synthetic_flag}"
         )
 
+    @stpreset.command("webui")
+    async def cmd_webui(self, event: AstrMessageEvent):
+        """查看插件可视化 WebUI 的运行状态与访问地址"""
+        if self._webui_server and self._webui_server.running:
+            auth_hint = "已开启口令保护" if self._webui_server.token else "未设置口令"
+            yield event.plain_result(
+                "🌐 SillyTavern 预设 WebUI 运行中\n"
+                f"- 访问地址：{self._webui_server.url}\n"
+                f"- 监听绑定：{self._webui_server.host}:{self._webui_server.actual_port}\n"
+                f"- 访问保护：{auth_hint}"
+            )
+            return
+        enabled = bool(self.config.get("webui_enabled", True))
+        if not enabled:
+            yield event.plain_result("WebUI 当前已禁用，可在插件配置中开启 webui_enabled 后重载插件。")
+        else:
+            yield event.plain_result("WebUI 未处于运行状态，请检查端口是否被占用并查看 AstrBot 日志。")
+
 
     # ------------------------------------------------------------------
     # 采样参数写入提供商 custom_extra_body（自动备份，可恢复）
@@ -856,7 +919,9 @@ class STPresetPlugin(Star):
             if kind == "preset":
                 msg = self._import_preset_bytes(blob, getattr(file_comp, "name", None) or "preset.json")
             else:
-                msg = self._import_card_bytes(blob, getattr(file_comp, "name", None) or "card", umo)
+                card = self._import_card_bytes(blob, getattr(file_comp, "name", None) or "card", umo)
+                cname = card.get("name") or (getattr(file_comp, "name", None) or "角色卡")
+                msg = f"✅ 角色卡 [{cname}] 已绑定至当前会话（清除绑定：/stpreset cardoff）"
             event.stop_event()
             yield event.plain_result(msg)
         except Exception as exc:

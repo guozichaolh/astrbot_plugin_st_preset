@@ -638,8 +638,19 @@ function esc(s) {
 }
 
 const BRIDGE = window.AstrBotPluginView || null;
+let _bridgeReadyPromise = null;
+function bridgeReady() {
+  if (!_bridgeReadyPromise) {
+    _bridgeReadyPromise = (BRIDGE && typeof BRIDGE.ready === 'function')
+      ? BRIDGE.ready().catch(() => {})
+      : Promise.resolve();
+  }
+  return _bridgeReadyPromise;
+}
 async function api(path, opts = {}) {
   if (BRIDGE) {
+    // 宿主要求先就绪（注入鉴权上下文），否则 apiGet/apiPost 会失败
+    await bridgeReady();
     // 仪表盘内嵌模式：经宿主 Bridge 调用插件 Web API（使用当前登录会话，无需口令）
     let ep = path.replace(/^\/api\//, '');
     const method = (opts.method || 'GET').toUpperCase();
@@ -694,6 +705,7 @@ function switchPage(pageId) {
   if (pageId === 'overview') loadOverview();
   if (pageId === 'presets') loadPresets();
   if (pageId === 'sessions') loadSessions();
+  if (pageId === 'preview' || pageId === 'cleaner') populatePresetSelects();
   if (pageId === 'settings') loadSettings();
 }
 

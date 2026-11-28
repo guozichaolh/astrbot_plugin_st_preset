@@ -656,6 +656,7 @@ function switchPage(pageId) {
   if (pageId === 'overview') loadOverview();
   if (pageId === 'presets') loadPresets();
   if (pageId === 'sessions') loadSessions();
+  if (pageId === 'preview' || pageId === 'cleaner') populatePresetSelects();
   if (pageId === 'settings') loadSettings();
 }
 

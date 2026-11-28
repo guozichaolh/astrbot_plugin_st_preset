@@ -1,122 +1,62 @@
 {
+  "default_enabled": {
+    "description": "新会话默认启用预设",
+    "type": "bool",
+    "hint": "控制未单独配置的群聊/私聊是否默认开启 SillyTavern 预设注入（建议按需通过 /stpreset toggle 开启）。",
+    "default": false
+  },
+  "enable_preset_regex": {
+    "description": "启用预设自带正则脚本",
+    "type": "bool",
+    "hint": "执行预设 extensions.regex_scripts 中的 promptOnly 脚本（如 <interactive_input> 包裹、历史摘要压缩、断词越狱、思维链对 AI 隐藏）。只读纯字符串安全转换，绝不执行 JS。已处理内容哈希守卫保证幂等。",
+    "default": true
+  },
   "default_preset": {
+    "description": "默认预设名称",
     "type": "string",
-    "default": "",
-    "description": "默认预设",
-    "hint": "所有未用 /preset use 单独切换的会话生效；留空表示默认不启用。也可用 /preset default 名称 设置"
+    "hint": "presets/ 目录下的预设文件名（可省略 .json 后缀），例如 Meowssiah-2.1.7。",
+    "default": ""
   },
-  "char_name": {
+  "default_char_name": {
+    "description": "默认 {{char}} 角色名",
     "type": "string",
-    "default": "AI",
-    "description": "{{char}} 角色名",
-    "hint": "预设宏 {{char}} 的替换值；角色卡名称或 /preset set char_name 可覆盖"
+    "hint": "无法从当前人格或机器人信息提取角色名时使用的回退名称。",
+    "default": "Assistant"
   },
-  "user_name": {
+  "enable_history_denoise": {
+    "description": "启用内存历史去噪",
+    "type": "bool",
+    "hint": "在构造下一轮请求时，对内存中的历史记录副本剥离旧轮次思考链与免责声明块（不修改 AstrBot 持久化历史）。",
+    "default": true
+  },
+  "enable_response_clean": {
+    "description": "启用响应正文清洗",
+    "type": "bool",
+    "hint": "在 on_llm_response 高优先级钩子中剥离思考链/面板/免责标签并解包 <game>，防止下游 TTS 或 QQ 窗口泄露标签。",
+    "default": true
+  },
+  "empty_reply_fallback": {
+    "description": "空回复兜底提示",
     "type": "string",
-    "default": "",
-    "description": "{{user}} 用户名",
-    "hint": "留空时自动使用发送者昵称；/preset set user_name 可按预设覆盖"
+    "hint": "当模型回复被截断导致清洗后正文为空时返回的兜底文案，防止 QQ 发送空消息报错。",
+    "default": "（回复内容被截断或仅包含思考过程，请重试或输入“继续”）"
   },
-  "existing_prompt_mode": {
-    "type": "select",
-    "options": [
-      "char_desc",
-      "head",
-      "tail",
-      "persona_marker",
-      "off"
-    ],
-    "default": "char_desc",
-    "description": "AstrBot 已有 system_prompt（人设等）的融合位置",
-    "hint": "char_desc=放在预设 charDescription 标记的位置(默认,最贴合酒馆结构)；head=拼装结果开头(最安全)；tail=末尾；persona_marker=填入 personaDescription 标记；off=丢弃(纯酒馆模式,会失去安全指令/工具提示等)"
-  },
-  "post_history_position": {
-    "type": "select",
-    "options": [
-      "context_last",
-      "in_prompt"
-    ],
-    "default": "in_prompt",
-    "description": "chatHistory 之后条目(post_history)的注入位置",
-    "hint": "in_prompt=合并进本轮用户消息(紧贴最新输入之后,对Gemini权重最高,Spec默认)；context_last=作为最后几条上下文消息(保留角色分离)"
-  },
-  "skip_background_requests": {
+  "enable_synthetic_tool_transport": {
+    "description": "启用合成函数防截断传输（实验性）",
     "type": "bool",
-    "default": true,
-    "description": "跳过后台静默请求",
-    "hint": "无会话绑定或疑似结构化提取/总结类的 LLM 调用不注入预设，防止污染记忆总结等插件任务"
+    "hint": "默认关闭。开启后通过虚拟 Function Tool 承载正文并在返回时解包；若检测到请求已携带外部工具（MCP/联网/画图等）或已锁定 tool_choice，将自动旁路放行。",
+    "default": false
   },
-  "strip_catgod_markup": {
-    "type": "bool",
-    "default": true,
-    "description": "移除小猫之神(catgodml)菜单标记",
-    "hint": "<<<|catgodml|...>>> 是酒馆前端菜单语法，QQ 上无意义，默认移除"
-  },
-  "clean_display": {
-    "type": "bool",
-    "default": true,
-    "description": "清洗输出后展示",
-    "hint": "只影响发到聊天平台的文本；会话历史保留原始输出，下一轮正则脚本仍按酒馆语义处理"
-  },
-  "display_strip_think": {
-    "type": "bool",
-    "default": true,
-    "description": "隐藏思维链",
-    "hint": "移除 <think>/<thinking>/<think_nya>/<report_nya>/<thought>/<os> 块"
-  },
-  "display_strip_html_panels": {
-    "type": "bool",
-    "default": true,
-    "description": "移除 HTML 面板",
-    "hint": "移除 ```html 围栏块和 <!DOCTYPE html> 文档（酒馆前端美化用，QQ 无法渲染）"
-  },
-  "display_unwrap_tags": {
+  "extra_strip_tags": {
+    "description": "额外剥离的 XML 标签列表",
     "type": "list",
-    "default": [
-      "game",
-      "options",
-      "small",
-      "background",
-      "status",
-      "statebar",
-      "Status",
-      "state",
-      "play",
-      "reply",
-      "output",
-      "content"
-    ],
-    "description": "展开包裹标签(保留内容)",
-    "hint": "<summary> 会以【小结】标题展开"
+    "hint": "除内置非正文标签外，额外需要剥离的成对标签名（不含尖括号，例如 custom_panel）。",
+    "default": []
   },
-  "display_strip_blocks": {
+  "extra_bypass_keywords": {
+    "description": "额外后台任务放行关键词",
     "type": "list",
-    "default": [
-      "SUOT"
-    ],
-    "description": "整块删除的标签"
-  },
-  "hide_reasoning": {
-    "type": "bool",
-    "default": true,
-    "description": "隐藏模型原生推理内容",
-    "hint": "启用预设的会话不再单独展示 reasoning_content（酒馆预设自带思维链标记）"
-  },
-  "sampling_keys": {
-    "type": "list",
-    "default": [
-      "temperature",
-      "top_p",
-      "frequency_penalty",
-      "presence_penalty"
-    ],
-    "description": "采样参数同步键",
-    "hint": "/preset params apply 写入提供商 custom_extra_body 的键；需要 top_k/max_tokens 可自行添加。写入后全局生效"
-  },
-  "enable_synthetic_tool": {
-    "type": "bool",
-    "default": false,
-    "description": "合成函数防截断(预留,默认关)",
-    "hint": "参考 soliumbra_reply / emit_complete_response_ 思路：以虚拟 Function Tool 承载正文绕过纯文本截断。v1 仅预留开关与冲突检测策略（检测到外部工具自动旁路），尚未实现注入"
+    "hint": "若请求提示词包含这些关键词（不区分大小写），将视为后台静默任务直接放行，不注入 RP 预设。",
+    "default": []
   }
 }

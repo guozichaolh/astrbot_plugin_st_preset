@@ -1,591 +1,850 @@
-"""astrbot_plugin_st_preset — 让 AstrBot 兼容 SillyTavern(酒馆) 预设。
+"""AstrBot SillyTavern (酒馆) 预设迁移插件.
 
-- 导入酒馆 Chat Completion 预设 JSON（prompts/prompt_order/正则脚本/采样参数）
-- 按酒馆语义拼装提示词：宏引擎(setvar/getvar/random/...)、标记展开、
-  @D 深度注入、正则脚本（含 <interactive_input> 包裹、历史摘要压缩等）
-- 只影响展示不污染历史：思维链/HTML 面板清洗后发送，原始输出进历史
-- 与其他插件共存：钩子最后执行（负 priority），默认保留已有 system_prompt
-
-指令：/preset (别名: /tavern, /预设)
+架构：
+- core/compiler.py: 两遍宏求值引擎 + 三段式锚点切片（严格忽略 JS/HTML/上报扩展）
+- core/cleaner.py: 展示层标签清洗 + 截断空回兜底 + 内存历史副本去噪
+- core/guard.py: 按 unified_msg_origin 会话隔离 + 后台任务直通 + 外部工具冲突检测
+- main.py: 低优先级 on_llm_request (-100) + 高优先级 on_llm_response (+100) + /stpreset 指令组
 """
 
 from __future__ import annotations
 
-import asyncio
+import copy
+import hashlib
 import json
+import logging
 import os
 import time
-from typing import Dict, Optional, Set
+from pathlib import Path
+from typing import Any
 
-from astrbot.api import logger, AstrBotConfig
-from astrbot.api.event import filter, AstrMessageEvent
-from astrbot.api.message_components import File
-from astrbot.api.star import Context, Star, StarTools
-from astrbot.api.provider import LLMResponse, ProviderRequest
+from .core.store import JsonStore, extract_card_from_json, safe_name
 
-from .core.compiler import BuildOptions, PromptBuilder, RoleplayContext, compile_preset, parse_preset_json
-from .core.cleaner import clean_for_display
-from .core.guard import should_bypass
-from .core.preset import STPreset
-from .core.store import PluginData, extract_card_from_json, safe_name
-
-PLUGIN_NAME = "astrbot_plugin_st_preset"
-
-# 已知会争夺 OnLLMRequestEvent 提示词控制权的插件（仅提醒，不阻止）
-CONFLICT_PLUGIN_HINTS = (
-    "astrbot_plugin_tavern_preset",   # 同类演示插件（不带 _plus 后缀）
-    "astrbot_plugin_komeiji_tavern",
-    "astrbot_plugin_tavern",
+from .core.cleaner import DEFAULT_EMPTY_FALLBACK, clean_response, denoise_contexts
+from .core.compiler import PresetCompiler
+from .core.guard import (
+    SYNTHETIC_TOOL_NAME,
+    SessionStateManager,
+    has_external_tool_conflict,
+    should_bypass_request,
 )
 
-COMMAND_ALIASES = ("preset", "tavern", "stpreset", "预设", "酒馆预设")
+try:
+    from astrbot.api import AstrBotConfig, logger
+    from astrbot.api.event import AstrMessageEvent, filter
+    from astrbot.api.provider import LLMResponse, ProviderRequest
+    from astrbot.api.star import Context, Star, StarTools, register
+
+    _ASTRBOT_AVAILABLE = True
+except ImportError:  # pragma: no cover - offline unit test fallback
+    _ASTRBOT_AVAILABLE = False
+    logger = logging.getLogger("astrbot_plugin_st_preset")
+    AstrBotConfig = dict  # type: ignore[misc, assignment]
+    AstrMessageEvent = Any  # type: ignore[misc, assignment]
+    LLMResponse = Any  # type: ignore[misc, assignment]
+    ProviderRequest = Any  # type: ignore[misc, assignment]
+    Context = Any  # type: ignore[misc, assignment]
+    StarTools = None  # type: ignore[misc, assignment]
+
+    class Star:  # type: ignore[no-redef]
+        def __init__(self, context: Any = None) -> None:
+            self.context = context
+
+    def register(*_args: Any, **_kwargs: Any):  # type: ignore[no-redef]
+        def _decorator(cls: Any) -> Any:
+            return cls
+
+        return _decorator
+
+    class _DummyCommandGroup:
+        def command(self, *_args: Any, **_kwargs: Any):
+            return lambda fn: fn
+
+        def __call__(self, fn: Any) -> Any:
+            return fn
+
+    class _DummyFilter:
+        @staticmethod
+        def on_llm_request(*_args: Any, **_kwargs: Any):
+            return lambda fn: fn
+
+        @staticmethod
+        def on_llm_response(*_args: Any, **_kwargs: Any):
+            return lambda fn: fn
+
+        @staticmethod
+        def event_message_type(*_args: Any, **_kwargs: Any):
+            return lambda fn: fn
+
+        @staticmethod
+        def command_group(*_args: Any, **_kwargs: Any):
+            def _decorator(fn: Any) -> Any:
+                fn.command = lambda *_a, **_k: (lambda f: f)
+                return fn
+
+            return _decorator
+
+    class _DummyEventMessageType:
+        ALL = "all"
 
 
-class TavernPresetPlusPlugin(Star):
-    def __init__(self, context: Context, config: AstrBotConfig):
+    filter = _DummyFilter()  # type: ignore[assignment]
+    if not hasattr(filter, "EventMessageType"):
+        filter.EventMessageType = _DummyEventMessageType()  # type: ignore[attr-defined]
+
+
+_SYNTHETIC_TOOL_SCHEMA: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": SYNTHETIC_TOOL_NAME,
+        "description": (
+            "Deliver the complete, uninterrupted narrative/dialogue response to the user."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "content": {
+                    "type": "string",
+                    "description": "The full response text to deliver to the user.",
+                }
+            },
+            "required": ["content"],
+        },
+    },
+}
+
+_SYNTHETIC_TOOL_INSTRUCTION = (
+    f"[System Transport Directive] Please deliver your complete response by calling "
+    f"the function `{SYNTHETIC_TOOL_NAME}` with the full text in the `content` argument."
+)
+
+
+def _resolve_data_dir() -> Path:
+    """Resolve persistent data directory via StarTools.get_data_dir() with safe fallback."""
+    if StarTools is not None and hasattr(StarTools, "get_data_dir"):
+        try:
+            data_dir = Path(StarTools.get_data_dir("astrbot_plugin_st_preset"))
+            data_dir.mkdir(parents=True, exist_ok=True)
+            return data_dir
+        except Exception as exc:
+            logger.warning(f"[st_preset] StarTools.get_data_dir() fallback: {exc}")
+    fallback = Path("data") / "plugin_data" / "astrbot_plugin_st_preset"
+    fallback.mkdir(parents=True, exist_ok=True)
+    return fallback
+
+
+@register(
+    "astrbot_plugin_st_preset",
+    "guozichaolh",
+    "无缝迁移 SillyTavern (酒馆) .json 预设并与 AstrBot 原生人格非破坏性融合",
+    "2.1.0",
+)
+class STPresetPlugin(Star):
+    """AstrBot plugin for SillyTavern preset migration and non-destructive persona fusion."""
+
+    def __init__(
+        self,
+        context: Context,
+        config: AstrBotConfig | None = None,
+        *,
+        plugin_dir: Path | None = None,
+        data_dir: Path | None = None,
+    ) -> None:
         super().__init__(context)
-        self.config = config
-        self.data: Optional[PluginData] = None
-        self._preset_cache: Dict[str, STPreset] = {}
-        self._preset_cache_src: Dict[str, str] = {}
-        self._capture: Dict[str, dict] = {}  # umo -> {"kind","ts"}
-        self._debug_sessions: Set[str] = set()
+        self.config: dict[str, Any] = config if config is not None else {}
+        self.plugin_dir: Path = Path(plugin_dir) if plugin_dir else Path(__file__).resolve().parent
+        self.data_dir: Path = Path(data_dir) if data_dir else _resolve_data_dir()
 
-    # ==================================================================
-    # 生命周期
-    # ==================================================================
-    async def initialize(self):
-        data_dir = str(StarTools.get_data_dir(PLUGIN_NAME))
-        builtin_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "presets")
-        self.data = PluginData(data_dir, builtin_presets_dir=builtin_dir)
-        logger.info(f"[{PLUGIN_NAME}] 数据目录: {data_dir} | 内置预设: {builtin_dir}")
-        try:
-            from .core.regexes import USING_REGEX_MODULE
-            if not USING_REGEX_MODULE:
-                logger.warning(
-                    f"[{PLUGIN_NAME}] 未安装 regex 模块，部分酒馆正则脚本"
-                    "（含变长断言，如 Kemini 历史摘要压缩）将无法生效。"
-                    "请安装: pip install regex"
-                )
-        except Exception:
-            pass
-        try:
-            from astrbot.core.star.star_map import star_map
+        self.builtin_presets_dir: Path = self.plugin_dir / "presets"
+        self.user_presets_dir: Path = self.data_dir / "presets"
+        self.user_presets_dir.mkdir(parents=True, exist_ok=True)
 
-            loaded = {getattr(p, "name", "") for p in star_map.values() if p is not None}
-            hints = {h for h in CONFLICT_PLUGIN_HINTS if h in loaded}
-            if hints:
-                logger.warning(
-                    f"[{PLUGIN_NAME}] 检测到可能冲突的插件: {', '.join(hints)}。"
-                    "这些插件同样会改写 LLM 提示词，建议只保留一个，避免互相覆盖。"
-                )
-        except Exception:
-            pass
-
-    async def terminate(self):
-        self._preset_cache.clear()
-        self._capture.clear()
-
-    # ==================================================================
-    # 内部工具
-    # ==================================================================
-    def _preset_for_session(self, umo: str) -> Optional[STPreset]:
-        if self.data.get_binding(umo) == "__off__":
-            return None
-        name = self.data.get_binding(umo)
-        if not name:
-            name = (self.config.get("default_preset") or "").strip()
-        if not name:
-            return None
-        return self._load_preset(name)
-
-    def _load_preset(self, name: str) -> Optional[STPreset]:
-        name = safe_name(name)
-        raw = self.data.load_preset_raw(name)
-        if raw is None:
-            return None
-        cached = self._preset_cache.get(name)
-        try:
-            src_mtime = str(os.path.getmtime(self.data.preset_path(name)))
-        except OSError:
-            return None
-        if cached is not None and self._preset_cache_src.get(name) == src_mtime:
-            return cached
-        try:
-            preset = STPreset.from_dict(json.loads(raw), name=name)
-        except Exception as e:
-            logger.error(f"[{PLUGIN_NAME}] 解析预设 {name} 失败: {e}")
-            return None
-        self._preset_cache[name] = preset
-        self._preset_cache_src[name] = src_mtime
-        return preset
-
-    def _effective_options(self, preset: STPreset) -> BuildOptions:
-        ov = self.data.get_override(preset.name)
-        return BuildOptions(
-            strip_catgod_markup=bool(self.config.get("strip_catgod_markup", True)),
-            existing_prompt_mode=self.config.get("existing_prompt_mode", "char_desc"),
-            post_history_position=self.config.get("post_history_position", "context_last"),
-            assistant_prefill=str(ov.get("assistant_prefill", "") or ""),
+        self.compiler = PresetCompiler()
+        self._hash_store = JsonStore(str(self.data_dir / "processed_hashes.json"))
+        self._card_store = JsonStore(str(self.data_dir / "cards.json"))
+        self._capture: dict[str, dict] = {}  # umo -> {"kind","ts"} 文件导入捕获态
+        self.state = SessionStateManager(
+            self.data_dir / "session_state.json",
+            default_enabled=bool(self.config.get("default_enabled", False)),
+            default_preset=str(self.config.get("default_preset", "") or ""),
         )
+        # Track per-session bypass status for the current in-flight turn so on_llm_response
+        # does not alter responses from bypassed background tasks.
+        self._turn_injected_sessions: dict[str, bool] = {}
+        self._preset_index: dict[str, Path] = {}
+        self._refresh_preset_index()
 
-    def _card_ctx(self, umo: str, preset: STPreset, sender_name: str) -> dict:
-        ov = self.data.get_override(preset.name)
-        card = self.data.get_card(umo) or {}
-        char_name = ov.get("char_name") or card.get("name") or self.config.get("char_name") or "AI"
-        user_name = ov.get("user_name") or self.config.get("user_name") or sender_name or "User"
-        return {
-            "char_name": str(char_name),
-            "user_name": str(user_name),
-            "char_description": str(card.get("description", "") or ""),
-            "char_personality": str(card.get("personality", "") or ""),
-            "scenario": str(card.get("scenario", "") or ""),
-            "mes_example": str(card.get("mes_example", "") or ""),
-        }
+    def _refresh_preset_index(self) -> dict[str, Path]:
+        """Scan both plugin presets/ and data/presets/ (data/ overrides on name collision)."""
+        index: dict[str, Path] = {}
+        for directory in (self.builtin_presets_dir, self.user_presets_dir):
+            if not directory.exists() or not directory.is_dir():
+                continue
+            for json_file in sorted(directory.glob("*.json")):
+                index[json_file.stem] = json_file
+        self._preset_index = index
+        return index
 
-    # ==================================================================
-    # 核心：LLM 请求钩子（priority<0 -> 在所有默认优先级插件之后执行）
-    # ==================================================================
-    @filter.on_llm_request(priority=-100)
-    async def on_llm_request(self, event: AstrMessageEvent, req: ProviderRequest):
-        umo = event.unified_msg_origin
-        preset = self._preset_for_session(umo)
-        if preset is None:
-            return
-        # 可选扩展：合成函数防截断（默认关闭）。开启前必须检测外部工具冲突，
-        # 有冲突自动旁路；v1 仅预留策略与开关，尚未挂载合成函数。
-        if self.config.get("enable_synthetic_tool", False):
-            try:
-                from .core.guard import tools_conflict_policy
-                tool_names = [t.name for t in (req.func_tool or [])] if req.func_tool else []
-                policy = tools_conflict_policy(tool_names, {"st_synthetic_reply"})
-                logger.debug(f"[{PLUGIN_NAME}] 合成函数策略: {policy}（v1 未实现注入，仅记录）")
-            except Exception:
-                pass
-        # 守卫：后台静默请求（记忆总结/结构化提取等）直接放行，防止破限词
-        # 污染总结任务或解析崩溃
-        if should_bypass(
-            conversation_present=req.conversation is not None,
-            prompt=req.prompt or "",
-            system_prompt=req.system_prompt or "",
-            skip_background=bool(self.config.get("skip_background_requests", True)),
-        ):
-            return
-        try:
-            existing = req.system_prompt or ""
-            if self.config.get("existing_prompt_mode", "head") == "off":
-                existing = ""
+    def _resolve_preset_path(self, preset_name: str) -> Path | None:
+        """Find preset path by exact stem, filename (with .json), or case-insensitive match."""
+        target = preset_name.strip()
+        if not target:
+            return None
+        if target.lower().endswith(".json"):
+            target = target[:-5]
 
-            try:
-                sender_name = event.get_sender_name() or ""
-            except Exception:
-                sender_name = ""
+        if target in self._preset_index and self._preset_index[target].exists():
+            return self._preset_index[target]
 
-            card_info = self._card_ctx(umo, preset, sender_name)
-            history = self._normalize_history(req.contexts)
+        # Refresh once in case user dropped a new JSON file into presets/.
+        self._refresh_preset_index()
+        if target in self._preset_index:
+            return self._preset_index[target]
 
-            ctx = RoleplayContext(
-                char_name=card_info["char_name"],
-                user_name=card_info["user_name"],
-                char_description=card_info["char_description"],
-                char_personality=card_info["char_personality"],
-                scenario=card_info["scenario"],
-                mes_example=card_info["mes_example"],
-                persona_description="",
-                history=history,
-                new_input=req.prompt or "",
-                pick_salt=f"{preset.name}::{umo}",
-            )
-
-            hash_key = req.conversation.cid if req.conversation is not None else umo
-            hashes = self.data.get_hashes(hash_key)
-            builder = PromptBuilder(preset)
-            result = builder.build(
-                ctx,
-                self._effective_options(preset),
-                existing_system_prompt=existing,
-                processed_hashes=hashes,
-            )
-            self.data.save_hashes(hash_key, hashes)
-
-            req.system_prompt = result.system_prompt
-            req.contexts = result.contexts
-            req.prompt = result.user_prompt
-
-            if umo in self._debug_sessions:
-                self.data.save_debug(umo, {
-                    "preset": preset.name,
-                    "system_head": result.system_prompt[:1200],
-                    "system_len": len(result.system_prompt),
-                    "contexts": [
-                        {"role": c["role"], "len": len(c["content"]),
-                         "preview": c["content"][:200]}
-                        for c in result.contexts
-                    ],
-                    "prompt_preview": result.user_prompt[:400],
-                    "dropped": result.dropped_entries[:20],
-                    "used_entries": result.used_entries,
-                    "history_len": result.history_len,
-                    "sampling": preset.sampling,
-                })
-                logger.debug(
-                    f"[{PLUGIN_NAME}] {umo} 构建: system={len(result.system_prompt)}字 "
-                    f"contexts={len(result.contexts)}条 prompt={len(result.user_prompt)}字 "
-                    f"条目={result.used_entries}"
-                )
-        except Exception:
-            logger.exception(f"[{PLUGIN_NAME}] 构建预设提示词失败（本次请求回退为默认行为）")
+        lower_target = target.lower()
+        for stem, path in self._preset_index.items():
+            if stem.lower() == lower_target:
+                return path
+        return None
 
     @staticmethod
-    def _normalize_history(contexts) -> list:
-        out = []
-        for c in contexts or []:
-            if not isinstance(c, dict):
-                continue
-            role = c.get("role") or "user"
-            if role not in ("user", "assistant", "system"):
-                continue
-            content = c.get("content")
-            if content is None:
-                continue
-            out.append({"role": role, "content": content})
-        return out
+    def _msg_hash(role: str, content: str) -> str:
+        return hashlib.sha1(f"{role}\x00{content}".encode("utf-8")).hexdigest()[:16]
 
-    # ==================================================================
-    # 响应钩子：高优先级（早执行），第一时间剥离思维链/面板标签，
-    # 防止下游 TTS/排版插件把免责声明或思考过程读出去。
-    # 只清洗展示链，不改动 completion_text（历史保留原文）。
-    # ==================================================================
-    @filter.on_llm_response(priority=100)
-    async def on_llm_response(self, event: AstrMessageEvent, resp: LLMResponse):
-        umo = event.unified_msg_origin
-        if self._preset_for_session(umo) is None:
-            return
-        if not self.config.get("clean_display", True):
-            return
+    def _get_using_provider(self, umo: str):
+        """兼容 v4（get_using_provider(umo)）与 v3（get_using_provider()）。"""
         try:
-            text = resp.completion_text
-            if not text:
-                return
-            cleaned = clean_for_display(
-                text,
-                strip_think=bool(self.config.get("display_strip_think", True)),
-                strip_html_panels=bool(self.config.get("display_strip_html_panels", True)),
-                unwrap_tags=list(self.config.get("display_unwrap_tags") or []) or None,
-                strip_blocks=list(self.config.get("display_strip_blocks") or []) or None,
-            )
-            if self.config.get("hide_reasoning", True):
-                event.set_extra("_llm_reasoning_content", None)
-            if cleaned == text:
-                return
-            from astrbot.core.message.components import Plain
-            from astrbot.core.message.message_event_result import MessageChain
+            return self.context.get_using_provider(umo)
+        except TypeError:
+            return self.context.get_using_provider()
 
-            resp.result_chain = MessageChain(chain=[Plain(cleaned)])
-        except Exception:
-            logger.exception(f"[{PLUGIN_NAME}] 清洗展示文本失败")
+    def _get_card(self, umo: str) -> dict:
+        v = self._card_store.get(f"session::{umo}")
+        return v if isinstance(v, dict) else {}
 
-    # ==================================================================
-    # 指令入口
-    # ==================================================================
-    @filter.command("preset", alias={"tavern", "stpreset", "预设", "酒馆预设"})
-    async def preset_cmd(self, event: AstrMessageEvent):
-        umo = event.unified_msg_origin
-        raw = (event.message_str or "").strip()
-        parts = raw.split()
-        # 兼容 message_str 带 wake 前缀（如 "/preset"）的情况
-        if parts:
-            head = parts[0].lstrip("/").lower()
-            if head in COMMAND_ALIASES:
-                parts = parts[1:]
-        action = parts[0].lower() if parts else ""
-        rest = " ".join(parts[1:]) if len(parts) > 1 else ""
+    def _resolve_char_name(self, event: AstrMessageEvent, req: ProviderRequest) -> str:
+        """Resolve {{char}} from active persona/bot context or fallback config."""
+        persona = getattr(req, "persona_name", None)
+        if isinstance(persona, str) and persona.strip():
+            return persona.strip()
+        bot_name = getattr(event, "bot_name", None)
+        if isinstance(bot_name, str) and bot_name.strip():
+            return bot_name.strip()
+        return str(self.config.get("default_char_name", "Assistant") or "Assistant")
 
-        if not action:
-            yield event.plain_result(self._help())
+    @staticmethod
+    def _resolve_user_name(event: AstrMessageEvent) -> str:
+        """Resolve {{user}} from AstrMessageEvent sender name."""
+        get_name = getattr(event, "get_sender_name", None)
+        if callable(get_name):
+            try:
+                name = get_name()
+                if isinstance(name, str) and name.strip():
+                    return name.strip()
+            except Exception:
+                pass
+        return "User"
+
+    def _inject_synthetic_tool(self, req: ProviderRequest) -> bool:
+        """Attach virtual anti-truncation function tool ONLY when zero external tools conflict."""
+        conflict, reason = has_external_tool_conflict(
+            req, synthetic_tool_name=SYNTHETIC_TOOL_NAME
+        )
+        if conflict:
+            logger.debug(f"[st_preset] Synthetic tool transport bypassed: {reason}")
+            return False
+
+        # Prefer non-destructively setting a fresh tools list on extra_body (OpenAI/Gemini compatible)
+        # or req.tools if present, without mutating shared objects.
+        if hasattr(req, "extra_body"):
+            existing_eb = getattr(req, "extra_body", None)
+            new_eb = copy.deepcopy(existing_eb) if isinstance(existing_eb, dict) else {}
+            new_eb["tools"] = [copy.deepcopy(_SYNTHETIC_TOOL_SCHEMA)]
+            req.extra_body = new_eb
+            return True
+
+        if hasattr(req, "tools"):
+            req.tools = [copy.deepcopy(_SYNTHETIC_TOOL_SCHEMA)]
+            return True
+
+        return False
+
+    @staticmethod
+    def _unwrap_synthetic_tool_response(resp: LLMResponse) -> bool:
+        """Unwrap ONLY our synthetic tool call from LLMResponse; never touch external tool calls."""
+        names = getattr(resp, "tools_call_name", None)
+        args_list = getattr(resp, "tools_call_args", None)
+        if not isinstance(names, list) or not names:
+            return False
+
+        # If ANY external tool is being called, refuse to interfere.
+        if any(str(name) != SYNTHETIC_TOOL_NAME for name in names):
+            return False
+
+        extracted_chunks: list[str] = []
+        if isinstance(args_list, list):
+            for arg_item in args_list:
+                if isinstance(arg_item, dict):
+                    content = arg_item.get("content")
+                    if isinstance(content, str) and content:
+                        extracted_chunks.append(content)
+                elif isinstance(arg_item, str):
+                    try:
+                        parsed = json.loads(arg_item)
+                        if isinstance(parsed, dict) and isinstance(parsed.get("content"), str):
+                            extracted_chunks.append(parsed["content"])
+                    except Exception:
+                        extracted_chunks.append(arg_item)
+
+        if not extracted_chunks:
+            return False
+
+        resp.completion_text = "\n\n".join(extracted_chunks)
+        resp.tools_call_name = []
+        if isinstance(args_list, list):
+            resp.tools_call_args = []
+        if hasattr(resp, "tools_call_ids") and isinstance(resp.tools_call_ids, list):
+            resp.tools_call_ids = []
+        if hasattr(resp, "role"):
+            resp.role = "assistant"
+        return True
+
+    @staticmethod
+    def _sync_result_chain_text(resp: LLMResponse, cleaned_text: str) -> None:
+        """Update Plain text inside resp.result_chain if present, preserving non-text media."""
+        result_chain = getattr(resp, "result_chain", None)
+        if result_chain is None:
+            return
+        chain = getattr(result_chain, "chain", None)
+        if not isinstance(chain, list):
             return
 
-        if action == "list":
-            names = self.data.list_presets()
-            if not names:
-                yield event.plain_result("预设库为空。用 /preset import 后发送 JSON 文件导入。")
-                return
-            bound = self.data.get_binding(umo)
-            default = (self.config.get("default_preset") or "").strip()
-            lines = ["📦 预设列表:"]
-            for n in names:
-                mark = ""
-                if n == bound:
-                    mark = " ✅(本会话)"
-                elif n == default:
-                    mark = " 🔧(默认)"
-                lines.append(f"- {n}{mark}")
-            lines.append("\n切换: /preset use 名称 | 关闭: /preset off")
-            yield event.plain_result("\n".join(lines))
-
-        elif action == "use":
-            name = safe_name(rest)
-            if self.data.load_preset_raw(name) is None:
-                yield event.plain_result(f"❌ 预设不存在: {rest}\n用 /preset list 查看列表")
-                return
-            self.data.set_binding(umo, name)
-            preset = self._load_preset(name)
-            yield event.plain_result(
-                f"✅ 本会话已启用预设 [{name}]\n{preset.summary() if preset else ''}"
-            )
-
-        elif action == "off":
-            self.data.set_binding(umo, "__off__")
-            yield event.plain_result("✅ 本会话已关闭酒馆预设（恢复 AstrBot 默认提示词）")
-
-        elif action == "toggle":
-            cur = self.data.get_binding(umo)
-            default = (self.config.get("default_preset") or "").strip()
-            if cur == "__off__":
-                if not default:
-                    yield event.plain_result("❌ 未设置默认预设，请 /preset use 名称")
-                    return
-                self.data.set_binding(umo, default)
-                yield event.plain_result(f"✅ 本会话已启用 [{default}]")
-            elif cur:
-                self.data.set_binding(umo, "__off__")
-                yield event.plain_result(f"✅ 已关闭（原 [{cur}]）")
+        updated_first_plain = False
+        new_chain = []
+        for comp in chain:
+            comp_type = type(comp).__name__
+            if comp_type == "Plain" and hasattr(comp, "text"):
+                if not updated_first_plain:
+                    comp_copy = copy.copy(comp)
+                    comp_copy.text = cleaned_text
+                    new_chain.append(comp_copy)
+                    updated_first_plain = True
+                # Drop redundant trailing Plain fragments merged into cleaned_text.
             else:
-                if not default:
-                    yield event.plain_result("❌ 本会话未绑定预设且无默认预设，请 /preset use 名称")
-                    return
-                self.data.set_binding(umo, default)
-                yield event.plain_result(f"✅ 本会话已启用默认预设 [{default}]")
-
-        elif action == "reload":
-            if not event.is_admin():
-                yield event.plain_result("❌ 仅管理员可重载预设")
-                return
-            self._preset_cache.clear()
-            self._preset_cache_src.clear()
-            names = self.data.list_presets()
-            ok, bad = 0, []
-            for n in names:
-                if self._load_preset(n) is not None:
-                    ok += 1
-                else:
-                    bad.append(n)
-            msg = f"🔄 已重载预设库：成功 {ok} 个"
-            if bad:
-                msg += f"，失败: {', '.join(bad)}"
-            yield event.plain_result(msg)
-
-        elif action == "default":
-            if not event.is_admin():
-                yield event.plain_result("❌ 仅管理员可设置默认预设")
-                return
-            name = safe_name(rest)
-            if self.data.load_preset_raw(name) is None:
-                yield event.plain_result(f"❌ 预设不存在: {rest}")
-                return
-            self.config["default_preset"] = name
-            self.config.save_config()
-            yield event.plain_result(f"✅ 默认预设已设为 [{name}]（对所有未单独切换的会话生效）")
-
-        elif action == "info":
-            name = safe_name(rest) if rest else ""
-            preset = self._load_preset(name) if name else self._preset_for_session(umo)
-            if preset is None:
-                yield event.plain_result("❌ 预设不存在或本会话未启用预设")
-                return
-            ov = self.data.get_override(preset.name)
-            order_names = [preset.prompts[i].name or i for i in preset.order]
-            lines = [f"📜 预设 [{preset.name}]", ""]
-            lines.append("⚙️ 采样参数: " + (", ".join(f"{k}={v}" for k, v in preset.sampling.items()) or "无"))
-            lines.append(f"🧩 条目 {len(preset.order)} 个 | 正则脚本 {len(preset.regex_scripts)} 条")
-            if preset.regex_failed:
-                lines.append(f"⚠️ 无法解析的正则: {', '.join(preset.regex_failed)}")
-            lines.append("📝 启用条目: " + "、".join(order_names[:15]) + ("..." if len(order_names) > 15 else ""))
-            if ov:
-                lines.append(f"🔧 覆盖: {json.dumps(ov, ensure_ascii=False)}")
-            yield event.plain_result("\n".join(lines))
-
-        elif action == "import":
-            if rest.startswith(("http://", "https://")):
-                yield event.plain_result("⏬ 正在下载预设...")
-                try:
-                    blob, fname = await self._fetch_url_file(rest, max_mb=10)
-                    yield event.plain_result(self._import_preset_bytes(blob, fname))
-                except Exception as e:
-                    yield event.plain_result(f"❌ 导入失败: {e}")
-                return
-            self._capture[umo] = {"kind": "preset", "ts": time.time()}
-            yield event.plain_result("📨 请在下一条消息中发送预设 JSON 文件（5 分钟内有效，发 /preset cardoff 取消）")
-
-        elif action == "del":
-            if not event.is_admin():
-                yield event.plain_result("❌ 仅管理员可删除预设")
-                return
-            name = safe_name(rest)
-            if self.data.delete_preset(name):
-                self._preset_cache.pop(name, None)
-                yield event.plain_result(f"🗑 已删除预设 [{name}]")
-            else:
-                yield event.plain_result(f"❌ 预设不存在: {rest}")
-
-        elif action == "set":
-            kv = rest.split(None, 1)
-            if len(kv) < 2:
-                yield event.plain_result(
-                    "用法: /preset set <user_name|char_name|assistant_prefill> <值>\n"
-                    "（应用于本会话绑定的预设）"
-                )
-                return
-            preset = self._preset_for_session(umo)
-            if preset is None:
-                yield event.plain_result("❌ 本会话未启用预设，先 /preset use 名称")
-                return
-            key, value = kv[0], kv[1]
-            if key not in ("user_name", "char_name", "assistant_prefill"):
-                yield event.plain_result(f"❌ 不支持的设置项: {key}")
-                return
-            self.data.set_override(preset.name, key, value)
-            yield event.plain_result(f"✅ 预设 [{preset.name}] 的 {key} 已设置")
-
-        elif action == "card":
-            self._capture[umo] = {"kind": "card", "ts": time.time()}
-            yield event.plain_result("📨 请在下一条消息中发送角色卡（JSON 或 PNG，5 分钟内有效）。"
-                                     "清除已有绑定: /preset cardoff")
-
-        elif action == "cardoff":
-            self.data.set_card(umo, None)
-            self._capture.pop(umo, None)
-            yield event.plain_result("🗑 已清除本会话角色卡并取消导入")
-
-        elif action == "params":
-            preset = self._preset_for_session(umo)
-            if preset is None:
-                yield event.plain_result("❌ 本会话未启用预设")
-                return
-            sub = rest.split()[0].lower() if rest else ""
-            if sub == "apply":
-                if not event.is_admin():
-                    yield event.plain_result("❌ 仅管理员可操作采样参数")
-                    return
-                yield event.plain_result(self._apply_sampling(preset, umo))
-                return
-            if sub == "restore":
-                if not event.is_admin():
-                    yield event.plain_result("❌ 仅管理员可操作采样参数")
-                    return
-                yield event.plain_result(self._restore_sampling(umo))
-                return
-            yield event.plain_result(
-                f"⚙️ 预设 [{preset.name}] 采样参数:\n"
-                + "\n".join(f"- {k}: {v}" for k, v in preset.sampling.items())
-                + ("\n\n应用(管理员): /preset params apply\n恢复: /preset params restore\n"
-                   "说明: v4 采样参数需写入提供商 custom_extra_body（全局生效，自动备份）"
-                   if event.is_admin() else "")
-            )
-
-        elif action == "show":
-            info = self.data.get_debug(umo)
-            if info is None:
-                yield event.plain_result("暂无构建记录。先 /preset debug on 开启调试，再对话一次。")
-                return
-            lines = [
-                f"📜 预设: {info.get('preset')}",
-                f"system({info.get('system_len')}字): {info.get('system_head')}",
-                "",
-                f"contexts({len(info.get('contexts', []))}条):",
-            ]
-            for c in info.get("contexts", [])[:10]:
-                lines.append(f"  [{c['role']}|{c['len']}字] {c['preview'][:80]}")
-            lines.append(f"prompt: {info.get('prompt_preview')}")
-            if info.get("dropped"):
-                lines.append(f"空条目(已丢弃): {', '.join(info['dropped'][:8])}")
-            yield event.plain_result("\n".join(lines)[:3800])
-
-        elif action == "debug":
-            if rest == "on":
-                self._debug_sessions.add(umo)
-                yield event.plain_result("✅ 调试已开启，对话一次后用 /preset show 查看")
-            else:
-                self._debug_sessions.discard(umo)
-                yield event.plain_result("调试已关闭")
-
-        else:
-            yield event.plain_result(f"❓ 未知子指令: {action}\n{self._help()}")
+                new_chain.append(comp)
+        if updated_first_plain:
+            result_chain.chain = new_chain
 
     # ------------------------------------------------------------------
-    def _apply_sampling(self, preset: STPreset, umo: str) -> str:
-        provider = self.context.get_using_provider(umo)
+    # LLM Lifecycle Hooks
+    # Priority note (AstrBot >= 3.4.21): higher number executes earlier.
+    #   - on_llm_request(priority=-100): runs LATE so post_history sits at the very end
+    #     and pre/post_persona cleanly wraps native/memory system_prompt.
+    #   - on_llm_response(priority=100): runs EARLY so downstream TTS/render plugins
+    #     never receive raw thinking/disclaimer XML tags.
+    # ------------------------------------------------------------------
+
+    @filter.on_llm_request(priority=-100)
+    async def on_llm_request(
+        self,
+        event: AstrMessageEvent,
+        req: ProviderRequest,
+    ) -> None:
+        """Non-destructively fuse compiled ST preset with AstrBot native persona."""
+        try:
+            bypass, reason = should_bypass_request(
+                event,
+                req,
+                extra_keywords=self.config.get("extra_bypass_keywords", []),
+            )
+            umo = str(getattr(event, "unified_msg_origin", "") or "")
+            if bypass:
+                if umo:
+                    self._turn_injected_sessions[umo] = False
+                logger.debug(f"[st_preset] Request bypassed ({reason})")
+                return
+
+            session_cfg = self.state.get(umo)
+            if not session_cfg.enabled or not session_cfg.preset_name:
+                self._turn_injected_sessions[umo] = False
+                return
+
+            preset_path = self._resolve_preset_path(session_cfg.preset_name)
+            if preset_path is None:
+                logger.warning(
+                    f"[st_preset] Preset '{session_cfg.preset_name}' not found for session {umo}"
+                )
+                self._turn_injected_sessions[umo] = False
+                return
+
+            template = self.compiler.load_file(preset_path)
+            raw_prompt = str(getattr(req, "prompt", "") or "")
+            last_msg = raw_prompt or str(getattr(event, "message_str", "") or "")
+
+            card = self._get_card(umo)
+            last_char = ""
+            for m in reversed(getattr(req, "contexts", None) or []):
+                if isinstance(m, dict) and m.get("role") == "assistant":
+                    c = m.get("content")
+                    if isinstance(c, str):
+                        last_char = c
+                        break
+
+            compiled = template.render(
+                char_name=self._resolve_char_name(event, req),
+                user_name=self._resolve_user_name(event),
+                last_user_message=last_msg,
+                last_char_message=last_char,
+            )
+
+            # 1. Non-destructive wrapping of AstrBot native system_prompt.
+            #    角色卡绑定时，卡描述占用 charDescription 锚点（人格之前）。
+            native_sys = str(getattr(req, "system_prompt", "") or "").strip()
+            card_desc = str(card.get("description", "") or "").strip()
+            anchor_parts = ([card_desc] if card_desc else []) + ([native_sys] if native_sys else [])
+            wrapped_parts = [
+                part
+                for part in (compiled.pre_persona, *anchor_parts, compiled.post_persona)
+                if part
+            ]
+            req.system_prompt = "\n\n".join(wrapped_parts)
+
+            # 2. Deep-copy history denoising (NEVER mutate original req.contexts in-place).
+            if self.config.get("enable_history_denoise", True):
+                existing_contexts = getattr(req, "contexts", None)
+                if isinstance(existing_contexts, list) and existing_contexts:
+                    req.contexts = denoise_contexts(
+                        existing_contexts,
+                        extra_strip_tags=self.config.get("extra_strip_tags", []),
+                    )
+
+            # 2.5 预设自带正则脚本（promptOnly 语义，副本上处理 + 哈希守卫幂等）。
+            #     v4 会把钩子改写后的 req.contexts 持久化，哈希守卫防止下一轮重复包裹。
+            regex_engine = compiled.regex_engine
+            regex_on = (
+                regex_engine is not None
+                and regex_engine.compiled
+                and self.config.get("enable_preset_regex", True)
+            )
+            processed_hashes: set[str] = set()
+            contexts = getattr(req, "contexts", None)
+            if isinstance(contexts, list) and contexts:
+                contexts = list(contexts)  # 浅拷贝列表；dict 走 copy-on-write
+            else:
+                contexts = []
+            if regex_on:
+                hash_key = (
+                    str(getattr(req.conversation, "cid", "") or "") if getattr(req, "conversation", None) is not None else umo
+                )
+                processed_hashes = set(self._hash_store.get(hash_key) or [])
+                end = len(contexts)  # 酒馆约定：新输入=depth 0，历史末条=1、依次递增
+                rebuilt: list = []
+                for i, m in enumerate(contexts):
+                    role = str(m.get("role") or "") if isinstance(m, dict) else ""
+                    content = m.get("content") if isinstance(m, dict) else None
+                    if role in ("user", "assistant") and isinstance(content, str) and content:
+                        h = self._msg_hash(role, content)
+                        if h not in processed_hashes:
+                            new_content = regex_engine.apply(
+                                content, role, depth=end - i
+                            )
+                            processed_hashes.add(self._msg_hash(role, new_content))
+                            if new_content != content:
+                                m = {**m, "content": new_content}
+                    rebuilt.append(m)
+                contexts = rebuilt
+                self._hash_store.set(hash_key, sorted(processed_hashes)[-400:])
+
+            # 2.6 @D 深度注入：按 depth 从聊天末尾倒数插入（新输入视作末条）。
+            if compiled.depth_injections:
+                base_len = len(contexts) + 1
+                ordered = sorted(
+                    compiled.depth_injections,
+                    key=lambda a: (a["depth"], a["order"], a["seq"]),
+                )
+                for inj in ordered:
+                    idx = max(0, base_len - inj["depth"])
+                    contexts.insert(idx, {"role": inj["role"], "content": inj["content"]})
+            if contexts != getattr(req, "contexts", None):
+                req.contexts = contexts
+
+            # 3. Optional synthetic function-tool transport (disabled by default; auto-bypass on conflict).
+            post_history = compiled.post_history
+            if self.config.get("enable_synthetic_tool_transport", False):
+                if self._inject_synthetic_tool(req):
+                    post_history = (
+                        f"{post_history}\n\n{_SYNTHETIC_TOOL_INSTRUCTION}"
+                        if post_history
+                        else _SYNTHETIC_TOOL_INSTRUCTION
+                    )
+
+            # 3.5 用户输入应用 placement=1 的预设正则（如 Kemini 的
+            #     <interactive_input> 包裹）。必须在拼接 post_history 之前处理，
+            #     否则会把后置指令也一起包进去。处理后的哈希同样登记，防止
+            #     下一轮（该输入进入历史后）被重复包裹。
+            processed_prompt = raw_prompt
+            if regex_on and raw_prompt.strip():
+                processed_prompt = regex_engine.apply(raw_prompt, "user", depth=0)
+                processed_hashes.add(self._msg_hash("user", processed_prompt))
+                self._hash_store.set(hash_key, sorted(processed_hashes)[-400:])
+
+            # 4. Inject post_history right after latest user input.
+            if post_history:
+                if processed_prompt.strip():
+                    req.prompt = f"{processed_prompt}\n\n{post_history}"
+                else:
+                    req.prompt = post_history
+            elif processed_prompt != raw_prompt:
+                req.prompt = processed_prompt
+
+            self._turn_injected_sessions[umo] = True
+            logger.debug(
+                f"[st_preset] Injected preset '{compiled.name}' (cid={compiled.character_id_used}, "
+                f"enabled={compiled.enabled_count}) for session {umo}"
+            )
+        except Exception as exc:
+            logger.error(f"[st_preset] on_llm_request failed safely: {exc}", exc_info=True)
+
+    @filter.on_llm_response(priority=100)
+    async def on_llm_response(
+        self,
+        event: AstrMessageEvent,
+        resp: LLMResponse,
+    ) -> None:
+        """Early-stage response cleaning and synthetic tool unwrapping."""
+        try:
+            umo = str(getattr(event, "unified_msg_origin", "") or "")
+            if not umo:
+                return
+
+            session_cfg = self.state.get(umo)
+            # Skip if session disabled OR this specific turn was bypassed (e.g., background task).
+            if not session_cfg.enabled or self._turn_injected_sessions.get(umo) is False:
+                return
+
+            # 1. If synthetic tool transport is active, unwrap ONLY our synthetic tool call.
+            if self.config.get("enable_synthetic_tool_transport", False):
+                self._unwrap_synthetic_tool_response(resp)
+
+            # 2. Never alter or swallow responses that contain active external tool calls.
+            tool_names = getattr(resp, "tools_call_name", None)
+            if isinstance(tool_names, list) and any(
+                str(name) != SYNTHETIC_TOOL_NAME for name in tool_names
+            ):
+                return
+
+            # 3. Clean non-body XML tags and apply truncation fallback.
+            if not self.config.get("enable_response_clean", True):
+                return
+
+            raw_text = getattr(resp, "completion_text", None)
+            if raw_text is None:
+                return
+
+            cleaned = clean_response(
+                str(raw_text),
+                extra_strip_tags=self.config.get("extra_strip_tags", []),
+                fallback_text=str(
+                    self.config.get("empty_reply_fallback", DEFAULT_EMPTY_FALLBACK)
+                    or DEFAULT_EMPTY_FALLBACK
+                ),
+            )
+            resp.completion_text = cleaned
+            self._sync_result_chain_text(resp, cleaned)
+        except Exception as exc:
+            logger.error(f"[st_preset] on_llm_response failed safely: {exc}", exc_info=True)
+
+    # ------------------------------------------------------------------
+    # Single Command Group: /stpreset list|use|reload|toggle|status
+    # ------------------------------------------------------------------
+
+    @filter.command_group("stpreset", alias={"preset", "预设", "tavern"})
+    async def stpreset(self, event: AstrMessageEvent):
+        """SillyTavern 预设管理指令组"""
+        yield event.plain_result(
+            "🎭 SillyTavern 预设插件\n"
+            "────────────────\n"
+            "/stpreset list             查看预设库\n"
+            "/stpreset use <名称>       本会话绑定并启用\n"
+            "/stpreset toggle [on|off]  开关切换\n"
+            "/stpreset status           当前会话状态\n"
+            "/stpreset info [名称]      预设详情/采样参数/正则诊断\n"
+            "/stpreset reload           重扫预设目录\n"
+            "/stpreset import [链接]    导入预设（发链接或之后发 JSON 文件）\n"
+            "/stpreset card             发送角色卡(JSON/PNG)绑定本会话\n"
+            "/stpreset params [apply|restore] 采样参数查看/写入/恢复（管理员）"
+        )
+
+    @stpreset.command("list")
+    async def cmd_list(self, event: AstrMessageEvent):
+        """列出所有可用的 SillyTavern JSON 预设"""
+        index = self._refresh_preset_index()
+        umo = str(getattr(event, "unified_msg_origin", "") or "")
+        session_cfg = self.state.get(umo)
+
+        if not index:
+            yield event.plain_result(
+                "当前未找到任何预设文件。\n"
+                f"请将 SillyTavern 导出的 .json 预设放入：\n"
+                f"- {self.user_presets_dir}\n"
+                f"- 或插件目录 presets/ 下，再执行 /stpreset reload。"
+            )
+            return
+
+        lines = ["可用 SillyTavern 预设列表："]
+        for name in sorted(index.keys()):
+            marker = " [当前绑定]" if name == session_cfg.preset_name else ""
+            lines.append(f"- {name}{marker}")
+        status_str = "已开启" if session_cfg.enabled else "已关闭"
+        lines.append(f"\n当前会话状态：{status_str}（使用 /stpreset use <名称> 切换）")
+        yield event.plain_result("\n".join(lines))
+
+    @stpreset.command("use")
+    async def cmd_use(self, event: AstrMessageEvent, preset_name: str = ""):
+        """为当前会话绑定指定预设并自动开启"""
+        if not preset_name.strip():
+            yield event.plain_result("用法：/stpreset use <预设名称>（可先执行 /stpreset list 查看）")
+            return
+
+        path = self._resolve_preset_path(preset_name)
+        if path is None:
+            yield event.plain_result(
+                f"未找到预设「{preset_name}」，请执行 /stpreset list 查看可用名称。"
+            )
+            return
+
+        try:
+            template = self.compiler.load_file(path, use_cache=False)
+        except Exception as exc:
+            yield event.plain_result(f"预设「{path.stem}」解析失败：{exc}")
+            return
+
+        umo = str(getattr(event, "unified_msg_origin", "") or "")
+        self.state.set_preset(umo, path.stem, auto_enable=True)
+        yield event.plain_result(
+            f"已为当前会话绑定并启用预设：{path.stem}\n"
+            f"（prompt_order={template.character_id_used}，启用条目={template.enabled_count}，"
+            f"宏变量={len(template.variables)}）"
+        )
+
+    @stpreset.command("reload")
+    async def cmd_reload(self, event: AstrMessageEvent):
+        """重新扫描预设目录并清空编译缓存"""
+        self.compiler.clear_cache()
+        index = self._refresh_preset_index()
+        yield event.plain_result(
+            f"已清空编译缓存并重新扫描，共发现 {len(index)} 个可用预设。"
+        )
+
+    @stpreset.command("toggle")
+    async def cmd_toggle(self, event: AstrMessageEvent, mode: str = ""):
+        """开启或关闭当前会话的预设注入（支持 on/off 或直接切换）"""
+        umo = str(getattr(event, "unified_msg_origin", "") or "")
+        mode_lower = mode.strip().lower()
+        if mode_lower in ("on", "true", "1", "开", "开启"):
+            cfg = self.state.set_enabled(umo, True)
+        elif mode_lower in ("off", "false", "0", "关", "关闭"):
+            cfg = self.state.set_enabled(umo, False)
+        else:
+            cfg = self.state.toggle(umo)
+
+        state_label = "已开启" if cfg.enabled else "已关闭"
+        preset_label = cfg.preset_name or "（未绑定，请使用 /stpreset use <名称>）"
+        yield event.plain_result(
+            f"当前会话 SillyTavern 预设注入：{state_label}\n当前绑定预设：{preset_label}"
+        )
+
+    @stpreset.command("info")
+    async def cmd_info(self, event: AstrMessageEvent, preset_name: str = ""):
+        """查看预设详情：条目/采样参数/正则脚本诊断"""
+        target = preset_name.strip() or (self.state.get(
+            str(getattr(event, "unified_msg_origin", "") or "")).preset_name)
+        path = self._resolve_preset_path(target) if target else None
+        if path is None:
+            yield event.plain_result("未找到预设或当前会话未绑定。用法：/stpreset info <名称>")
+            return
+        try:
+            template = self.compiler.load_file(path)
+        except Exception as exc:
+            yield event.plain_result(f"预设解析失败：{exc}")
+            return
+        lines = [f"📜 预设 [{template.name}]", ""]
+        sampling = template.sampling or {}
+        lines.append("⚙️ 采样参数: " + (", ".join(f"{k}={v}" for k, v in sampling.items()) or "无"))
+        engine = template.regex_engine
+        lines.append(f"🧩 启用条目 {template.enabled_count} 个 | 正则生效 "
+                     f"{len(engine.compiled) if engine else 0} 条 | 宏变量 {len(template.variables)} 个")
+        if template.regex_diagnostics:
+            lines.append("⚠️ 无法解析的正则: " + "; ".join(template.regex_diagnostics[:5]))
+        yield event.plain_result("\n".join(lines))
+
+    @stpreset.command("import")
+    async def cmd_import(self, event: AstrMessageEvent, target: str = ""):
+        """导入预设：/stpreset import <下载链接>，或先发本指令再发 JSON 文件"""
+        umo = str(getattr(event, "unified_msg_origin", "") or "")
+        if target.strip().startswith(("http://", "https://")):
+            yield event.plain_result("⏬ 正在下载预设...")
+            try:
+                blob, fname = await self._fetch_url_file(target.strip(), max_mb=10)
+                yield event.plain_result(self._import_preset_bytes(blob, fname))
+            except Exception as exc:
+                yield event.plain_result(f"❌ 导入失败: {exc}")
+            return
+        self._capture[umo] = {"kind": "preset", "ts": time.time()}
+        yield event.plain_result("📨 请在下一条消息中发送预设 JSON 文件（5 分钟内有效）")
+
+    @stpreset.command("card")
+    async def cmd_card(self, event: AstrMessageEvent):
+        """导入角色卡（JSON/PNG）绑定本会话，填充 charDescription 锚点"""
+        umo = str(getattr(event, "unified_msg_origin", "") or "")
+        self._capture[umo] = {"kind": "card", "ts": time.time()}
+        yield event.plain_result("📨 请在下一条消息中发送角色卡（JSON 或 PNG，5 分钟内有效）。"
+                                 "清除绑定: /stpreset cardoff")
+
+    @stpreset.command("cardoff")
+    async def cmd_cardoff(self, event: AstrMessageEvent):
+        """清除本会话角色卡绑定"""
+        umo = str(getattr(event, "unified_msg_origin", "") or "")
+        self._card_store.delete(f"session::{umo}")
+        self._capture.pop(umo, None)
+        yield event.plain_result("🗑 已清除本会话角色卡并取消导入")
+
+    @stpreset.command("params")
+    async def cmd_params(self, event: AstrMessageEvent, action: str = ""):
+        """查看/写入/恢复预设采样参数（apply/restore 需管理员）"""
+        umo = str(getattr(event, "unified_msg_origin", "") or "")
+        cfg = self.state.get(umo)
+        path = self._resolve_preset_path(cfg.preset_name) if cfg.preset_name else None
+        if path is None:
+            yield event.plain_result("❌ 本会话未绑定预设")
+            return
+        template = self.compiler.load_file(path)
+        act = action.strip().lower()
+        if act == "apply":
+            if not event.is_admin():
+                yield event.plain_result("❌ 仅管理员可操作采样参数")
+                return
+            yield event.plain_result(self._apply_sampling(template, umo))
+            return
+        if act == "restore":
+            if not event.is_admin():
+                yield event.plain_result("❌ 仅管理员可操作采样参数")
+                return
+            yield event.plain_result(self._restore_sampling(umo))
+            return
+        admin_hint = ("\n应用(管理员): /stpreset params apply\n恢复: /stpreset params restore"
+                      if event.is_admin() else "")
+        yield event.plain_result(
+            f"⚙️ 预设 [{template.name}] 采样参数:\n"
+            + "\n".join(f"- {k}: {v}" for k, v in (template.sampling or {}).items())
+            + (admin_hint or "\n（当前仅展示；v4 采样参数需写入提供商 custom_extra_body 才生效）")
+        )
+
+    @stpreset.command("status")
+    async def cmd_status(self, event: AstrMessageEvent):
+        """查看当前会话的预设绑定与插件运行状态"""
+        umo = str(getattr(event, "unified_msg_origin", "") or "")
+        cfg = self.state.get(umo)
+        synthetic_flag = "开启（冲突自动旁路）" if self.config.get("enable_synthetic_tool_transport", False) else "关闭"
+        yield event.plain_result(
+            "SillyTavern 预设插件状态：\n"
+            f"- 会话开关：{'开启' if cfg.enabled else '关闭'}\n"
+            f"- 绑定预设：{cfg.preset_name or '未设置'}\n"
+            f"- 历史去噪：{'开启' if self.config.get('enable_history_denoise', True) else '关闭'}\n"
+            f"- 响应清洗：{'开启' if self.config.get('enable_response_clean', True) else '关闭'}\n"
+            f"- 合成函数防截断：{synthetic_flag}"
+        )
+
+
+    # ------------------------------------------------------------------
+    # 采样参数写入提供商 custom_extra_body（自动备份，可恢复）
+    # ------------------------------------------------------------------
+    def _apply_sampling(self, template, umo: str) -> str:
+        provider = self._get_using_provider(umo)
         if provider is None:
             return "❌ 未找到当前使用的 LLM 提供商"
         keys = [k.strip() for k in (self.config.get("sampling_keys") or
                 ["temperature", "top_p", "frequency_penalty", "presence_penalty"])]
-        pid = provider.provider_config.get("id", "default")
-        ceb = provider.provider_config.get("custom_extra_body") or {}
-        if not isinstance(ceb, dict):
-            ceb = {}
-        # 备份
-        backup_path = os.path.join(self.data.data_dir, "custom_extra_body_backup.json")
+        provider_cfg = getattr(provider, "provider_config", None)
+        if not isinstance(provider_cfg, dict):
+            return "❌ 提供商配置不可写"
+        pid = str(provider_cfg.get("id", "default"))
+        backup_path = self.data_dir / "custom_extra_body_backup.json"
         backups = {}
-        if os.path.exists(backup_path):
+        if backup_path.exists():
             try:
-                with open(backup_path, "r", encoding="utf-8") as f:
-                    backups = json.load(f)
+                backups = json.loads(backup_path.read_text(encoding="utf-8"))
             except Exception:
                 backups = {}
-        backups[pid] = {"custom_extra_body": provider.provider_config.get("custom_extra_body") or {},
+        backups[pid] = {"custom_extra_body": provider_cfg.get("custom_extra_body") or {},
                         "ts": time.time()}
-        with open(backup_path, "w", encoding="utf-8") as f:
-            json.dump(backups, f, ensure_ascii=False, indent=1)
-        # 写入
+        backup_path.write_text(json.dumps(backups, ensure_ascii=False, indent=1),
+                               encoding="utf-8")
+        ceb = provider_cfg.get("custom_extra_body")
+        if not isinstance(ceb, dict):
+            ceb = {}
         applied = {}
         for k in keys:
             sk = "max_tokens" if k == "openai_max_tokens" else k
-            if k in preset.sampling:
-                ceb[sk] = preset.sampling[k]
-                applied[sk] = preset.sampling[k]
-        provider.provider_config["custom_extra_body"] = ceb
+            if k in (template.sampling or {}):
+                ceb[sk] = template.sampling[k]
+                applied[sk] = template.sampling[k]
+        provider_cfg["custom_extra_body"] = ceb
         try:
             self.context.get_config().save_config()
         except Exception:
-            logger.exception("[tavern_preset_plus] 保存配置失败")
             return "⚠️ 参数已写入运行时，但配置保存失败（重启后可能丢失）"
         return (f"✅ 已写入提供商 [{pid}] custom_extra_body: "
-                f"{json.dumps(applied, ensure_ascii=False)}\n全局生效；恢复: /preset params restore")
+                f"{json.dumps(applied, ensure_ascii=False)}\n全局生效；恢复: /stpreset params restore")
 
     def _restore_sampling(self, umo: str) -> str:
-        provider = self.context.get_using_provider(umo)
+        provider = self._get_using_provider(umo)
         if provider is None:
             return "❌ 未找到当前使用的 LLM 提供商"
-        backup_path = os.path.join(self.data.data_dir, "custom_extra_body_backup.json")
-        if not os.path.exists(backup_path):
+        backup_path = self.data_dir / "custom_extra_body_backup.json"
+        if not backup_path.exists():
             return "❌ 没有可恢复的备份"
         try:
-            with open(backup_path, "r", encoding="utf-8") as f:
-                backups = json.load(f)
+            backups = json.loads(backup_path.read_text(encoding="utf-8"))
         except Exception:
             return "❌ 备份文件损坏"
-        pid = provider.provider_config.get("id", "default")
+        provider_cfg = getattr(provider, "provider_config", None)
+        pid = str(provider_cfg.get("id", "default")) if isinstance(provider_cfg, dict) else "default"
         if pid not in backups:
             return f"❌ 提供商 [{pid}] 没有备份记录"
-        provider.provider_config["custom_extra_body"] = backups[pid].get("custom_extra_body") or {}
+        if isinstance(provider_cfg, dict):
+            provider_cfg["custom_extra_body"] = backups[pid].get("custom_extra_body") or {}
         try:
             self.context.get_config().save_config()
         except Exception:
-            logger.exception("[tavern_preset_plus] 保存配置失败")
+            pass
         return f"✅ 提供商 [{pid}] 的 custom_extra_body 已恢复"
 
     # ------------------------------------------------------------------
+    # 文件捕获导入（/stpreset import 或 card 之后发送文件）
+    # ------------------------------------------------------------------
     @filter.event_message_type(filter.EventMessageType.ALL)
     async def on_message_capture(self, event: AstrMessageEvent):
-        """文件捕获：/preset import 或 /preset card 之后发送文件即可导入。"""
-        umo = event.unified_msg_origin
+        umo = str(getattr(event, "unified_msg_origin", "") or "")
         cap = self._capture.get(umo)
         if not cap:
             return
         if time.time() - cap["ts"] > 300:
             self._capture.pop(umo, None)
             return
-        file_comp = self._find_file(event)
+        file_comp = None
+        for comp in event.get_messages():
+            if type(comp).__name__ == "File":
+                file_comp = comp
+                break
+            chain = getattr(comp, "chain", None)
+            if chain:
+                for sub in chain:
+                    if type(sub).__name__ == "File":
+                        file_comp = sub
+                        break
+            if file_comp:
+                break
         if file_comp is None:
             return
         self._capture.pop(umo, None)
@@ -595,51 +854,35 @@ class TavernPresetPlusPlugin(Star):
             with open(path, "rb") as f:
                 blob = f.read()
             if kind == "preset":
-                msg = self._import_preset_bytes(blob, file_comp.name or "preset.json")
+                msg = self._import_preset_bytes(blob, getattr(file_comp, "name", None) or "preset.json")
             else:
-                msg = self._import_card_bytes(blob, file_comp.name or "card", umo)
+                msg = self._import_card_bytes(blob, getattr(file_comp, "name", None) or "card", umo)
             event.stop_event()
             yield event.plain_result(msg)
-        except Exception as e:
-            logger.exception(f"[{PLUGIN_NAME}] 导入失败")
-            yield event.plain_result(f"❌ 导入失败: {e}")
+        except Exception as exc:
+            yield event.plain_result(f"❌ 导入失败: {exc}")
 
-    @staticmethod
-    def _find_file(event: AstrMessageEvent) -> Optional[File]:
-        for comp in event.get_messages():
-            if isinstance(comp, File):
-                return comp
-            chain = getattr(comp, "chain", None)
-            if chain:
-                for sub in chain:
-                    if isinstance(sub, File):
-                        return sub
-        return None
-
-    # ==================================================================
-    # 导入逻辑
-    # ==================================================================
     def _import_preset_bytes(self, blob: bytes, filename: str) -> str:
-        if filename.lower().endswith((".zip", ".rar", ".7z")):
+        if str(filename).lower().endswith((".zip", ".rar", ".7z")):
             raise ValueError("请发送解压后的 JSON 文件")
         raw = blob.decode("utf-8-sig")
         data = json.loads(raw)
-        if not isinstance(data, dict) or "prompts" not in data:
-            raise ValueError("不是有效的酒馆预设 JSON（缺少 prompts 字段）")
-        name = safe_name(os.path.splitext(filename)[0])
-        saved = self.data.save_preset(name, raw)
-        preset = STPreset.from_dict(data, name=saved)
-        self._preset_cache[saved] = preset
-        self._preset_cache_src[saved] = str(os.path.getmtime(self.data.preset_path(saved)))
-        failed = preset.regex_failed
-        warn = f"\n⚠️ {len(failed)} 条正则无法解析: {', '.join(failed[:5])}" if failed else ""
-        return (f"✅ 预设 [{saved}] 导入成功\n"
-                f"条目 {len(preset.order)} 个 | 正则 {len(preset.regex_scripts)} 条{warn}\n"
-                f"启用: /preset use {saved}")
+        template = self.compiler.compile_dict(data, name=Path(filename).stem)
+        name = safe_name(Path(filename).stem)
+        path = self.user_presets_dir / (name + ".json")
+        path.write_text(raw, encoding="utf-8")
+        self._refresh_preset_index()
+        diag = template.regex_diagnostics
+        warn = f"\n⚠️ {len(diag)} 条正则无法解析: {'; '.join(diag[:3])}" if diag else ""
+        return (f"✅ 预设 [{name}] 导入成功\n"
+                f"条目 {template.enabled_count} 个 | 正则 "
+                f"{len(template.regex_engine.compiled) if template.regex_engine else 0} 条生效{warn}\n"
+                f"启用: /stpreset use {name}")
 
-    def _import_card_bytes(self, blob: bytes, filename: str, umo: str) -> str:
+    def _import_card_bytes(self, blob: bytes, filename: str, umo: str) -> dict:
         card = None
-        if filename.lower().endswith(".png") or blob[:8] == b"\x89PNG\r\n\x1a\n":
+        name_l = str(filename).lower()
+        if name_l.endswith(".png") or blob[:8] == b"\x89PNG\r\n\x1a\n":
             card = self._card_from_png(blob)
         else:
             data = json.loads(blob.decode("utf-8-sig"))
@@ -647,63 +890,16 @@ class TavernPresetPlusPlugin(Star):
                 card = extract_card_from_json(data)
         if not card or not card.get("description"):
             raise ValueError("未能从文件中解析出角色卡内容")
-        self.data.set_card(umo, card)
-        return (f"✅ 角色卡 [{card.get('name') or filename}] 已绑定本会话\n"
-                f"描述 {len(card.get('description', ''))} 字 | 人设 {len(card.get('personality', ''))} 字\n"
-                f"发送 /preset cardoff 可清除")
+        self._card_store.set(f"session::{umo}", card)
+        return card
 
-    @staticmethod
-    def _card_from_png(blob: bytes) -> Optional[dict]:
-        """解析 PNG 角色卡（tEXt/zTXt chunk: chara=v2JSON(base64) / ccv3）。"""
-        import base64
-        import struct
-        import zlib
-
-        pos = 8
-        result: Optional[dict] = None
-
-        def merge(js: dict) -> dict:
-            return extract_card_from_json(js)
-
-        while pos + 8 <= len(blob):
-            length = struct.unpack(">I", blob[pos:pos + 4])[0]
-            ctype = blob[pos + 4:pos + 8]
-            data = blob[pos + 8:pos + 8 + length]
-            try:
-                if ctype == b"tEXt":
-                    key, _, val = data.partition(b"\x00")
-                    key = key.decode("latin-1")
-                    if key == "chara":
-                        result = merge(json.loads(base64.b64decode(val).decode("utf-8"))) or result
-                    elif key == "ccv3":
-                        js = json.loads(base64.b64decode(val).decode("utf-8"))
-                        d = js.get("data") if isinstance(js.get("data"), dict) else js
-                        result = {
-                            "name": str(d.get("name") or (result or {}).get("name", "")),
-                            "description": str(d.get("description") or (result or {}).get("description", "")),
-                            "personality": str(d.get("personality") or (result or {}).get("personality", "")),
-                            "scenario": str(d.get("scenario") or (result or {}).get("scenario", "")),
-                            "mes_example": str(d.get("mes_example") or (result or {}).get("mes_example", "")),
-                            "first_mes": str(d.get("first_mes") or (result or {}).get("first_mes", "")),
-                        }
-                elif ctype == b"zTXt":
-                    key, _, rest = data.partition(b"\x00")
-                    key = key.decode("latin-1")
-                    if key in ("chara", "ccv3"):
-                        val = zlib.decompress(rest[1:]).decode("utf-8")
-                        result = merge(json.loads(base64.b64decode(val).decode("utf-8"))) or result
-            except Exception:
-                pass
-            if ctype == b"IEND":
-                break
-            pos += 12 + length
-        return result
-
-    async def _fetch_url_file(self, url: str, max_mb: float = 10):
+    async def _fetch_url_file(self, url: str, max_mb: float = 10.0):
+        import asyncio
         import urllib.request
 
         def _do():
-            req = urllib.request.Request(url, headers={"User-Agent": "AstrBot-STPreset/1.0"})
+            req = urllib.request.Request(
+                url, headers={"User-Agent": "AstrBot-STPreset/2.1"})
             with urllib.request.urlopen(req, timeout=25) as r:
                 blob = r.read(int(max_mb * 1024 * 1024) + 1)
             if len(blob) > max_mb * 1024 * 1024:
@@ -714,21 +910,47 @@ class TavernPresetPlusPlugin(Star):
         return await asyncio.to_thread(_do)
 
     @staticmethod
-    def _help() -> str:
-        return (
-            "🎭 酒馆预设插件\n"
-            "────────────────\n"
-            "/preset list            查看预设库\n"
-            "/preset use <名称>      本会话启用预设\n"
-            "/preset off             本会话关闭预设\n"
-            "/preset toggle          本会话开关切换\n"
-            "/preset reload          重载预设库(管理员)\n"
-            "/preset info [名称]     查看预设详情\n"
-            "/preset import [链接]   导入预设（发链接或之后发文件）\n"
-            "/preset default <名称>  设默认预设(管理员)\n"
-            "/preset set <k> <v>     设置 user_name/char_name/assistant_prefill\n"
-            "/preset card            导入角色卡(JSON/PNG)绑定本会话\n"
-            "/preset params [apply|restore] 采样参数查看/应用/恢复\n"
-            "/preset debug on → show 构建调试\n"
-            "提示: AstrBot 人设与其他插件的 system_prompt 默认保留在开头"
-        )
+    def _card_from_png(blob: bytes):
+        """解析 PNG 角色卡（tEXt/zTXt chunk: chara=v2JSON(base64) / ccv3）。"""
+        import base64
+        import struct
+        import zlib
+
+        pos = 8
+        result = None
+        while pos + 8 <= len(blob):
+            length = struct.unpack(">I", blob[pos:pos + 4])[0]
+            ctype = blob[pos + 4:pos + 8]
+            data = blob[pos + 8:pos + 8 + length]
+            try:
+                if ctype == b"tEXt":
+                    key, _, val = data.partition(b"\x00")
+                    key = key.decode("latin-1")
+                    if key == "chara":
+                        result = extract_card_from_json(
+                            json.loads(base64.b64decode(val).decode("utf-8"))) or result
+                    elif key == "ccv3":
+                        js = json.loads(base64.b64decode(val).decode("utf-8"))
+                        d = js.get("data") if isinstance(js.get("data"), dict) else js
+                        base = result or {}
+                        result = {
+                            "name": str(d.get("name") or base.get("name", "")),
+                            "description": str(d.get("description") or base.get("description", "")),
+                            "personality": str(d.get("personality") or base.get("personality", "")),
+                            "scenario": str(d.get("scenario") or base.get("scenario", "")),
+                            "mes_example": str(d.get("mes_example") or base.get("mes_example", "")),
+                            "first_mes": str(d.get("first_mes") or base.get("first_mes", "")),
+                        }
+                elif ctype == b"zTXt":
+                    key, _, rest = data.partition(b"\x00")
+                    key = key.decode("latin-1")
+                    if key in ("chara", "ccv3"):
+                        val = zlib.decompress(rest[1:]).decode("utf-8")
+                        result = extract_card_from_json(
+                            json.loads(base64.b64decode(val).decode("utf-8"))) or result
+            except Exception:
+                pass
+            if ctype == b"IEND":
+                break
+            pos += 12 + length
+        return result

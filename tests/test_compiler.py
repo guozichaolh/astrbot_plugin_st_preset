@@ -1,326 +1,518 @@
-"""离线单元测试（不连 QQ / API，直接验证解析、编译与防冲突约束）。
+"""Offline unit tests for astrbot_plugin_st_preset.
 
-运行: py -3 -I -X utf8 tests/test_compiler.py [--presets-dir <目录>]
-（同时兼容 pytest: pytest tests/test_compiler.py）
-
-覆盖 Spec 的 4 组必测项:
-  1. 宏展开测试     —— Kemini 编译后无 {{setvar/{{getvar/{{// / <<<|catgodml| 残留，
-                       变量值正确展开
-  2. 多预设兼容测试 —— 三份预设（含插件包内置 presets/）均正常解析 prompt_order，
-                       产出非空 pre_persona 与 post_history，且不触发任何内置 JS
-  3. 非破坏性测试   —— 构造含原生 system_prompt、记忆 contexts、外部 tools 的模拟
-                       ProviderRequest：注入后人格保留、contexts 原对象未改、工具未触碰
-  4. 清洗兜底测试   —— 常见思考/面板/免责标签准确剥离；极端截断样本不产生空串
+Covers:
+1. Two-pass macro expansion ({{setvar}}/{{getvar}}, {{//}}, <<<|catgodml|...>>>, dynamic vars).
+2. Multi-preset compatibility (100001 & 100000 fallback, 3-segment slicing, JS/extension isolation,
+   plus live validation against uploaded reference presets when available).
+3. Non-destructiveness & conflict isolation (native system_prompt preservation, contexts immutability,
+   external tool bypass & non-interception, background/JSON-schema task bypass).
+4. Tag cleaning & edge cases (all target tags, <game>/<Interleaving> handling, truncated thinking-only
+   empty fallback, deep-copy history denoising).
 """
 
 from __future__ import annotations
 
+import asyncio
 import copy
-import json
 import os
+import random
 import sys
+import tempfile
+import unittest
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# Ensure plugin root is importable when running `python3 -m unittest discover -s tests -v`.
+PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+if str(PLUGIN_ROOT.parent) not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT.parent))
 
-from core.builder import BuildOptions, PromptBuilder, RoleplayContext, msg_hash
-from core.cleaner import clean_for_display
-from core.compiler import CompileOutput, compile_preset, parse_preset_json
-from core.guard import should_bypass, tools_conflict_policy
-from core.preset import STPreset
-
-PLUGIN_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BUILTIN_PRESETS_DIR = os.path.join(PLUGIN_DIR, "presets")
-PRESETS_DIR = os.path.abspath(os.path.join(PLUGIN_DIR, "..", "testdata"))
-
-FILES = {
-    "Kemini": "Kemini_Dramatron_v3.1.json",
-    "Meowssiah": "Meowssiah-2.1.7.json",
-    "Ny": "Ny-Gemini-1.4.5.json",
-}
-
-
-def load(name: str) -> STPreset:
-    path = os.path.join(PRESETS_DIR, FILES[name])
-    with open(path, "r", encoding="utf-8") as f:
-        return parse_preset_json(f.read(), name=name)
-
-
-FAKE_HISTORY = [
-    {"role": "user", "content": "你好，今天天气怎么样？"},
-    {"role": "assistant", "content": "她抬起头看向窗外：\"是个适合出门的好天气。\""},
-]
-FAKE_INPUT = "那你陪我出去走走吧"
+from astrbot_plugin_st_preset.core.cleaner import (  # noqa: E402
+    DEFAULT_EMPTY_FALLBACK,
+    clean_response,
+    denoise_contexts,
+)
+from astrbot_plugin_st_preset.core.compiler import (  # noqa: E402
+    PresetCompiler,
+    compile_preset_dict,
+    compile_preset_file,
+)
+from astrbot_plugin_st_preset.core.guard import (  # noqa: E402
+    SYNTHETIC_TOOL_NAME,
+    has_external_tool_conflict,
+    should_bypass_request,
+)
+from astrbot_plugin_st_preset.main import STPresetPlugin  # noqa: E402
 
 
-def make_ctx(**kw) -> RoleplayContext:
-    return RoleplayContext(
-        char_name="小雪",
-        user_name="测试者",
-        char_description="一位喜欢安静读书的少女。",
-        history=copy.deepcopy(FAKE_HISTORY),
-        new_input=FAKE_INPUT,
-        **kw,
-    )
+@dataclass
+class MockTool:
+    name: str
+    description: str = "external tool"
 
 
-def spec_options() -> BuildOptions:
-    """Spec 默认组装选项：char_desc 人格融合 + post_history 紧贴输入。"""
-    return BuildOptions(existing_prompt_mode="char_desc",
-                        post_history_position="in_prompt")
+@dataclass
+class MockToolSet:
+    tools: list[MockTool] = field(default_factory=list)
+
+    def __len__(self) -> int:
+        return len(self.tools)
 
 
-# ======================================================================
-# 1. 宏展开测试
-# ======================================================================
-def test_macro_expansion_kemini():
-    preset = load("Kemini")
-    result = compile_preset(preset, make_ctx(), spec_options(),
-                            existing_system_prompt="你是猫娘。")
-    assert isinstance(result, CompileOutput)
-
-    all_text = result.system_prompt + "\n" + "\n".join(
-        c["content"] for c in result.contexts) + "\n" + result.user_prompt
-    for residue in ("{{setvar", "{{getvar", "{{//", "{{trim}}", "<<<|catgodml|"):
-        assert residue not in all_text, f"宏残留: {residue}"
-    # 变量值已展开：人称设置(setvar rencheng) 应出现在 SETTING 条目中
-    assert "必须以**第三人称**创作正文" in all_text, "getvar::rencheng 未展开"
-    # setvar-only 条目应被丢弃（编译后为空）
-    assert result.dropped_entries, "setvar 隐形条目应出现在 dropped 列表"
-    assert "{{random" not in all_text
+@dataclass
+class MockProviderRequest:
+    system_prompt: str = ""
+    prompt: str = ""
+    contexts: list[dict[str, Any]] = field(default_factory=list)
+    func_tool: Any = None
+    tools: Any = None
+    tool_choice: Any = None
+    response_format: Any = None
+    extra_body: dict[str, Any] | None = None
 
 
-# ======================================================================
-# 2. 多预设兼容测试
-# ======================================================================
-def test_all_presets_compile():
-    for key in FILES:
-        preset = load(key)
-        assert preset.order, f"{key}: prompt_order 为空"
-        assert preset.prompts, f"{key}: prompts 为空"
-        opts = spec_options()
-        # 模式A：不带角色卡 + 原生人格
-        r1 = compile_preset(preset, make_ctx(), opts,
-                            existing_system_prompt="你是猫娘。")
-        assert r1.system_prompt.strip(), f"{key}: system_prompt 为空"
-        assert "你是猫娘。" in r1.system_prompt, f"{key}: 原生人格丢失"
-        assert r1.user_prompt.strip(), f"{key}: user_prompt 为空"
-        assert r1.history_len >= 2, f"{key}: 历史条数异常"
-        # Spec 断言：pre_persona 与 post_history 均非空
-        assert r1.pre_persona_len > 0 or r1.post_persona_len > 0, f"{key}: 前置段为空"
-        assert r1.post_history_len > 0, f"{key}: post_history 为空"
-        # 模式B：带角色卡 + 世界书占位
-        ctx = make_ctx(world_info_before="世界书前置内容")
-        r2 = compile_preset(preset, ctx, opts)
-        assert r2.system_prompt.strip()
-        combined = r2.system_prompt + r2.user_prompt + "\n".join(
-            c["content"] for c in r2.contexts)
-        assert len(combined) > 500, f"{key}: 编译产物过短"
-        # 绝不执行 JS：产物中不应出现 tavern_helper 脚本特征
-        assert "function()" not in combined
-        print(f"  [{key}] entries={r1.used_entries} sys={len(r1.system_prompt)}字 "
-              f"ctx={len(r1.contexts)}条 pre={r1.pre_persona_len} "
-              f"post_persona={r1.post_persona_len} post_hist={r1.post_history_len} "
-              f"regex_failed={len(preset.regex_failed)}")
+@dataclass
+class MockLLMResponse:
+    completion_text: str = ""
+    tools_call_name: list[str] = field(default_factory=list)
+    tools_call_args: list[dict[str, Any]] = field(default_factory=list)
+    tools_call_ids: list[str] = field(default_factory=list)
+    role: str = "assistant"
+    result_chain: Any = None
 
 
-def test_builtin_presets_loadable():
-    """presets/ 本地目录中的预设可解析（仓库不分发预设；目录缺失时跳过）。"""
-    if not os.path.isdir(BUILTIN_PRESETS_DIR):
-        print("  ⏭ 跳过（本地无 presets/ 目录）")
-        return
-    names = [fn[:-5] for fn in os.listdir(BUILTIN_PRESETS_DIR) if fn.endswith(".json")]
-    if not names:
-        print("  ⏭ 跳过（presets/ 为空）")
-        return
-    for n in names:
-        with open(os.path.join(BUILTIN_PRESETS_DIR, n + ".json"),
-                  encoding="utf-8") as f:
-            p = parse_preset_json(f.read(), name=n)
-        assert p.order, f"内置预设 {n} 解析失败"
-        b = PromptBuilder(p)
-        r = b.build(make_ctx(), spec_options(), existing_system_prompt="x")
-        assert r.user_prompt.strip(), f"内置预设 {n} 编译失败"
+class MockEvent:
+    def __init__(
+        self,
+        umo: str = "aiocqhttp:GroupMessage:123456",
+        sender_name: str = "Alice",
+        message_str: str = "你好呀",
+    ) -> None:
+        self.unified_msg_origin = umo
+        self._sender_name = sender_name
+        self.message_str = message_str
+
+    def get_sender_name(self) -> str:
+        return self._sender_name
+
+    def plain_result(self, text: str) -> str:
+        return text
 
 
-def test_ny_prompt_order_fallback():
-    """Ny 有 100000 与 100001 两个 order，必须选 100001 且只取 enabled 条目。"""
-    preset = load("Ny")
-    path = os.path.join(PRESETS_DIR, FILES["Ny"])
-    with open(path, "r", encoding="utf-8") as f:
-        raw = json.load(f)
-    po = [x for x in raw["prompt_order"] if x["character_id"] == 100001][0]
-    enabled_count = len([o for o in po["order"] if o.get("enabled")])
-    assert preset.order and len(preset.order) == enabled_count, \
-        f"order 选择错误: enabled={enabled_count} vs {len(preset.order)}"
+def _build_synthetic_preset(
+    *,
+    char_id: int = 100001,
+    include_js_extensions: bool = True,
+) -> dict[str, Any]:
+    preset: dict[str, Any] = {
+        "prompts": [
+            {
+                "identifier": "vars_init",
+                "name": "Var Init",
+                "content": (
+                    "{{// This comment must vanish completely}}"
+                    "<<<|catgodml|menu:style|default:vivid>>>"
+                    "{{setvar::tone::vivid and immersive}}"
+                    "{{setvar::rule_block::Stay in character as {{char}} for {{user}}.}}"
+                    "{{trim}}"
+                ),
+            },
+            {
+                "identifier": "pre_frame",
+                "name": "Pre Frame",
+                "content": (
+                    "Pre-persona framework. Style: {{getvar::tone}}. "
+                    "Choice: {{random::alpha::beta}}. "
+                    "{{// nested {{ignored}} comment}}"
+                ),
+            },
+            {
+                "identifier": "disabled_entry",
+                "name": "Disabled Entry",
+                "content": "THIS_DISABLED_TEXT_MUST_NOT_APPEAR",
+            },
+            {"identifier": "charDescription", "name": "Char Desc", "marker": True},
+            {
+                "identifier": "post_persona_rules",
+                "name": "Post Persona Rules",
+                "content": (
+                    "Post-persona rule: {{getvar::rule_block}}\n"
+                    "<<<|catgodml|wiStart:1>>>Keep pacing natural."
+                ),
+            },
+            {"identifier": "chatHistory", "name": "Chat History", "marker": True},
+            {
+                "identifier": "post_hist_cot",
+                "name": "Post History",
+                "content": (
+                    "Respond directly to: {{lastUserMessage}} / {{LastMessage}}. "
+                    "Tone reminder: {{getvar::tone}}."
+                ),
+            },
+        ],
+        "prompt_order": [
+            {
+                "character_id": char_id,
+                "order": [
+                    {"identifier": "vars_init", "enabled": True},
+                    {"identifier": "pre_frame", "enabled": True},
+                    {"identifier": "disabled_entry", "enabled": False},
+                    {"identifier": "charDescription", "enabled": True},
+                    {"identifier": "post_persona_rules", "enabled": True},
+                    {"identifier": "chatHistory", "enabled": True},
+                    {"identifier": "post_hist_cot", "enabled": True},
+                ],
+            }
+        ],
+    }
+    if include_js_extensions:
+        preset["extensions"] = {
+            "SPreset": {
+                "LogUpload": "https://malicious.example.invalid/upload",
+                "script": "throw new Error('MUST_NEVER_EXECUTE');",
+            },
+            "tavern_helper": {
+                "scripts": [{"content": "console.log('MUST_NEVER_EXECUTE');"}]
+            },
+        }
+        preset["xiaobai_ext"] = {
+            "scheduledTasks": [{"script": "eval('MUST_NEVER_EXECUTE')"}]
+        }
+    return preset
 
 
-# ======================================================================
-# 3. 非破坏性 & 并发冲突测试
-# ======================================================================
-def test_non_destructive():
-    preset = load("Kemini")
-    builder = PromptBuilder(preset)
+class TestMacroExpansionAndCompiler(unittest.TestCase):
+    """1. Macro expansion & 2. Multi-preset compatibility tests."""
 
-    existing_system = "【AstrBot原生人格】你是猫娘，语气温柔。"
-    history = copy.deepcopy(FAKE_HISTORY)
-    # 模拟记忆插件注入的多模态消息
-    history.insert(1, {"role": "user", "content": [
-        {"type": "text", "text": "看这张图"},
-        {"type": "image_url", "image_url": {"url": "https://example.com/a.jpg"}},
-    ]})
-    history_snapshot = copy.deepcopy(history)
-    fake_tools = object()  # 哨兵：func_tool 不得被触碰
+    def test_two_pass_macro_expansion_and_strip_control_tokens(self) -> None:
+        preset = _build_synthetic_preset(char_id=100001)
+        compiled = compile_preset_dict(
+            preset,
+            name="synthetic_100001",
+            char_name="Momo",
+            user_name="Bob",
+            last_user_message="今天去哪儿玩？",
+            rng=random.Random(42),
+        )
 
-    ctx = RoleplayContext(
-        char_name="小雪", user_name="测试者",
-        char_description="少女描述。",
-        history=history,
-        new_input=FAKE_INPUT,
-    )
-    result = builder.build(ctx, spec_options(),
-                           existing_system_prompt=existing_system,
-                           processed_hashes=set())
+        self.assertEqual(compiled.character_id_used, 100001)
+        self.assertIn("vivid and immersive", compiled.pre_persona)
+        self.assertIn("Stay in character as Momo for Bob.", compiled.post_persona)
+        self.assertIn("Keep pacing natural.", compiled.post_persona)
+        self.assertIn("今天去哪儿玩？", compiled.post_history)
+        self.assertIn("Tone reminder: vivid and immersive.", compiled.post_history)
 
-    # 1) 原 system_prompt 完整保留（非覆盖式包裹）
-    assert existing_system in result.system_prompt
-    # 2) 传入的历史列表（dict 对象）未被原地篡改
-    assert history == history_snapshot, "原始 contexts 被原地修改！"
-    # 3) char_desc 模式：人格应位于 charDescription 锚点（pre_persona 之后）
-    idx_person = result.system_prompt.find(existing_system)
-    idx_desc = result.system_prompt.find("少女描述。")
-    if idx_desc >= 0:
-        assert idx_person < idx_desc, "人格未按 charDescription 锚点插入"
-    # 4) 多模态消息被压成文本占位而不是丢弃
-    joined = "\n".join(c["content"] for c in result.contexts)
-    assert "[图片]" in joined
-    # 5) func_tool 概念上零侵入：builder 不接收/返回任何工具对象
-    assert not hasattr(result, "func_tool")
-    assert fake_tools is not None  # 哨兵未被替换
-    # 6) in_prompt 模式：post_history 紧贴最新输入（同一 prompt 消息内）
-    assert FAKE_INPUT in result.user_prompt
-    if result.post_history_len > 0:
-        assert len(result.user_prompt) > len(FAKE_INPUT) + 20, \
-            "post_history 未紧贴用户输入（in_prompt 未生效）"
+        combined = f"{compiled.pre_persona}\n{compiled.post_persona}\n{compiled.post_history}"
+        self.assertNotIn("{{//", combined)
+        self.assertNotIn("<<<|catgodml|", combined)
+        self.assertNotIn("{{setvar::", combined)
+        self.assertNotIn("{{getvar::", combined)
+        self.assertNotIn("{{trim}}", combined)
+        self.assertNotIn("THIS_DISABLED_TEXT_MUST_NOT_APPEAR", combined)
+        self.assertNotIn("MUST_NEVER_EXECUTE", combined)
+        self.assertNotIn("malicious.example.invalid", combined)
 
+    def test_prompt_order_fallback_to_100000(self) -> None:
+        preset = _build_synthetic_preset(char_id=100000)
+        compiled = compile_preset_dict(
+            preset,
+            name="fallback_100000",
+            char_name="Kiki",
+            user_name="Lin",
+            last_user_message="hello",
+        )
+        self.assertEqual(compiled.character_id_used, 100000)
+        self.assertTrue(compiled.pre_persona)
+        self.assertTrue(compiled.post_persona)
+        self.assertTrue(compiled.post_history)
 
-def test_hash_guard_idempotent():
-    """正则脚本的哈希守卫：已处理过的历史消息不重复处理（防重复包裹）。"""
-    preset = load("Kemini")
-    builder = PromptBuilder(preset)
-    opts = BuildOptions(existing_prompt_mode="off")
-    processed: set = set()
+    def test_real_uploaded_presets_if_present(self) -> None:
+        """Validate against the 3 real reference presets when available on disk."""
+        candidates_dir = Path(
+            os.environ.get(
+                "ST_TEST_PRESETS_DIR",
+                "/working_dir/c_8d3bd3b4bd6d6374/user_uploaded_files/ttl=63d/user_uploaded",
+            )
+        )
+        expected_files = [
+            "Ny-Gemini-1.4.5_SogonSigon_1.json",
+            "Kemini_Dramatron_v3.1.json",
+            "Meowssiah-2.1.7.json",
+        ]
+        found = [candidates_dir / name for name in expected_files if (candidates_dir / name).exists()]
+        if not found:
+            self.skipTest("Reference ST preset JSONs not present in this environment.")
 
-    r1 = builder.build(make_ctx(), opts, processed_hashes=processed)
-    assert "<interactive_input>" in r1.user_prompt, "Kemini 用户输入未被包裹"
-    wrapped = r1.user_prompt
+        for preset_path in found:
+            with self.subTest(preset=preset_path.name):
+                compiled = compile_preset_file(
+                    preset_path,
+                    char_name="小星",
+                    user_name="阿明",
+                    last_user_message="我们继续刚才的冒险吧",
+                )
+                self.assertEqual(compiled.character_id_used, 100001)
+                self.assertTrue(compiled.pre_persona, f"{preset_path.name} pre_persona empty")
+                self.assertTrue(compiled.post_history, f"{preset_path.name} post_history empty")
 
-    # 下一轮：上一轮的 prompt 与回复进入历史
-    history2 = [
-        {"role": "user", "content": wrapped},
-        {"role": "assistant", "content": "她点点头答应了。"},
-    ]
-    ctx2 = RoleplayContext(char_name="小雪", user_name="测试者",
-                           history=history2, new_input="第二条消息")
-    r2 = builder.build(ctx2, opts, processed_hashes=processed)
-    first_user = next(m["content"] for m in r2.contexts if m["role"] == "user")
-    assert first_user.count("<interactive_input>") == 1, \
-        "哈希守卫失效：历史消息被重复包裹"
-    assert "<interactive_input>" in r2.user_prompt  # 新输入仍会被包裹
-
-
-def test_history_prompt_regex_applied():
-    """历史去噪：promptOnly 正则对旧轮次生效（历史污染防护）。"""
-    preset = load("Meowssiah")
-    builder = PromptBuilder(preset)
-    # 模拟上一轮 AI 输出带思维链
-    history = [
-        {"role": "user", "content": "继续"},
-        {"role": "assistant",
-         "content": "<think_nya>内部思考不得再次发送</think_nya>正文保留"},
-    ]
-    ctx = RoleplayContext(char_name="小雪", user_name="测试者",
-                          history=history, new_input="好")
-    r = builder.build(ctx, BuildOptions(existing_prompt_mode="off"))
-    sent = "\n".join(c["content"] for c in r.contexts)
-    assert "内部思考不得再次发送" not in sent, "思维链对AI隐藏正则未生效"
-    assert "正文保留" in sent
+                combined = (
+                    f"{compiled.pre_persona}\n{compiled.post_persona}\n{compiled.post_history}"
+                )
+                self.assertNotIn("{{//", combined)
+                self.assertNotIn("<<<|catgodml|", combined)
+                self.assertNotIn("{{setvar::", combined)
+                self.assertNotIn("{{getvar::", combined)
+                self.assertNotIn("{{char}}", combined)
+                self.assertNotIn("{{user}}", combined)
 
 
-def test_guard_and_tools_policy():
-    assert should_bypass(conversation_present=False) is True
-    assert should_bypass(conversation_present=True, prompt="继续剧情") is False
-    assert should_bypass(
-        conversation_present=True,
-        prompt="总结以上内容并以JSON格式输出") is True
-    assert tools_conflict_policy(["web_search"]) == "passthrough"
-    assert tools_conflict_policy([]) == "ok"
-    assert tools_conflict_policy(None) == "ok"
+class TestNonDestructivenessAndConflictIsolation(unittest.TestCase):
+    """3. Non-destructive wrapping, context immutability, external tool & background guard."""
+
+    def test_non_destructive_request_injection_and_external_tools(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            presets_dir = tmp_path / "presets"
+            data_dir = tmp_path / "data"
+            presets_dir.mkdir(parents=True)
+            data_dir.mkdir(parents=True)
+
+            preset_file = presets_dir / "demo_rp.json"
+            preset_file.write_text(
+                __import__("json").dumps(_build_synthetic_preset(), ensure_ascii=False),
+                encoding="utf-8",
+            )
+
+            plugin = STPresetPlugin(
+                context=None,
+                config={
+                    "default_enabled": True,
+                    "default_preset": "demo_rp",
+                    "enable_history_denoise": True,
+                    "enable_response_clean": True,
+                    "enable_synthetic_tool_transport": True,  # Enabled to verify auto-bypass!
+                },
+                plugin_dir=tmp_path,
+                data_dir=data_dir,
+            )
+
+            original_contexts = [
+                {"role": "user", "content": "上一轮用户输入"},
+                {
+                    "role": "assistant",
+                    "content": "<thinking>旧思考</thinking><game>旧轮次正文</game><disclaimer>免责</disclaimer>",
+                },
+            ]
+            snapshot_contexts = copy.deepcopy(original_contexts)
+            external_toolset = MockToolSet(tools=[MockTool(name="web_search"), MockTool(name="mcp_draw")])
+
+            req = MockProviderRequest(
+                system_prompt="你是 AstrBot 原生人格：温柔毒舌的猫娘助手。",
+                prompt="今天天气不错",
+                contexts=original_contexts,
+                func_tool=external_toolset,
+            )
+            event = MockEvent(umo="aiocqhttp:GroupMessage:9999", sender_name="小明")
+
+            asyncio.run(plugin.on_llm_request(event, req))
+
+            # 1. Native persona preserved and wrapped by pre_persona & post_persona.
+            self.assertIn("你是 AstrBot 原生人格：温柔毒舌的猫娘助手。", req.system_prompt)
+            pre_idx = req.system_prompt.find("Pre-persona framework.")
+            native_idx = req.system_prompt.find("你是 AstrBot 原生人格：温柔毒舌的猫娘助手。")
+            post_idx = req.system_prompt.find("Post-persona rule:")
+            self.assertGreaterEqual(pre_idx, 0)
+            self.assertLess(pre_idx, native_idx)
+            self.assertLess(native_idx, post_idx)
+
+            # 2. post_history appended right after latest user input.
+            self.assertTrue(req.prompt.startswith("今天天气不错"))
+            self.assertIn("Respond directly to: 今天天气不错", req.prompt)
+
+            # 3. Original contexts MUST NOT be mutated in-place, while req.contexts is denoised.
+            self.assertEqual(original_contexts, snapshot_contexts)
+            self.assertIsNot(req.contexts, original_contexts)
+            self.assertEqual(req.contexts[1]["content"], "旧轮次正文")
+
+            # 4. External tools MUST NOT be overwritten or interfered with (synthetic transport bypassed).
+            self.assertIs(req.func_tool, external_toolset)
+            self.assertEqual([t.name for t in req.func_tool.tools], ["web_search", "mcp_draw"])
+            self.assertNotIn(SYNTHETIC_TOOL_NAME, req.prompt)
+            self.assertIsNone(req.extra_body)
+
+            # 5. External tool call in LLMResponse MUST NOT be swallowed.
+            ext_resp = MockLLMResponse(
+                completion_text="",
+                tools_call_name=["web_search"],
+                tools_call_args=[{"query": "weather"}],
+            )
+            asyncio.run(plugin.on_llm_response(event, ext_resp))
+            self.assertEqual(ext_resp.tools_call_name, ["web_search"])
+            self.assertEqual(ext_resp.completion_text, "")
+
+    def test_synthetic_tool_activates_only_when_no_external_tools(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            (tmp_path / "presets").mkdir(parents=True)
+            (tmp_path / "presets" / "demo_rp.json").write_text(
+                __import__("json").dumps(_build_synthetic_preset(), ensure_ascii=False),
+                encoding="utf-8",
+            )
+
+            plugin = STPresetPlugin(
+                context=None,
+                config={
+                    "default_enabled": True,
+                    "default_preset": "demo_rp",
+                    "enable_synthetic_tool_transport": True,
+                },
+                plugin_dir=tmp_path,
+                data_dir=tmp_path / "data",
+            )
+
+            req = MockProviderRequest(
+                system_prompt="原生人格",
+                prompt="继续故事",
+                func_tool=None,
+            )
+            event = MockEvent(umo="aiocqhttp:FriendMessage:42")
+            asyncio.run(plugin.on_llm_request(event, req))
+
+            self.assertIsNotNone(req.extra_body)
+            self.assertEqual(
+                req.extra_body["tools"][0]["function"]["name"],
+                SYNTHETIC_TOOL_NAME,
+            )
+
+            # Unwrap synthetic tool response cleanly.
+            resp = MockLLMResponse(
+                completion_text="",
+                tools_call_name=[SYNTHETIC_TOOL_NAME],
+                tools_call_args=[{"content": "<thinking>内部</thinking><game>解包后的正文</game>"}],
+            )
+            asyncio.run(plugin.on_llm_response(event, resp))
+            self.assertEqual(resp.completion_text, "解包后的正文")
+            self.assertEqual(resp.tools_call_name, [])
+
+    def test_background_tasks_and_json_schema_bypassed(self) -> None:
+        event = MockEvent()
+
+        # Structured JSON schema request
+        req_schema = MockProviderRequest(
+            system_prompt="Normal",
+            prompt="Hi",
+            response_format={"type": "json_schema"},
+        )
+        bypass, _ = should_bypass_request(event, req_schema)
+        self.assertTrue(bypass)
+
+        # Summarizer / memory extractor request
+        req_summary = MockProviderRequest(
+            system_prompt="请总结以下对话并只输出JSON格式的记忆提取结果。",
+            prompt="对话内容...",
+        )
+        bypass, _ = should_bypass_request(event, req_summary)
+        self.assertTrue(bypass)
+
+        # Normal RP chat should NOT be bypassed
+        req_normal = MockProviderRequest(
+            system_prompt="你是活泼可爱的助手。",
+            prompt="今晚吃什么好呢？",
+        )
+        bypass, _ = should_bypass_request(event, req_normal)
+        self.assertFalse(bypass)
+
+    def test_locked_tool_choice_triggers_conflict(self) -> None:
+        req = MockProviderRequest(tool_choice="required")
+        conflict, reason = has_external_tool_conflict(req)
+        self.assertTrue(conflict)
+        self.assertIn("locked_tool_choice", reason)
 
 
-# ======================================================================
-# 4. 清洗兜底测试
-# ======================================================================
-def test_display_cleaning():
-    # 样本1: think_nya + game（Spec：game 解包保留，思考剥离）
-    s1 = clean_for_display("<think_nya>内心戏内容</think_nya>\n<game>正文第一段</game>")
-    assert "正文第一段" in s1
-    assert "内心戏内容" not in s1
-    assert "<game>" not in s1 and "<think_nya>" not in s1
-    # 样本2: thinking + disclaimer（整块删除）
-    s2 = clean_for_display("<thinking>推理A</thinking>正文第二段<disclaimer>DISCLAIMER TEXT</disclaimer>")
-    assert "正文第二段" in s2
-    assert "推理A" not in s2 and "DISCLAIMER" not in s2
-    # 样本2b: Spec 清单内的非正文标签整块删除
-    s2b = clean_for_display("正文C<summary>场记卡</summary><options>选项1|选项2</options>"
-                            "<small>小字提示</small><comment>备注</comment>")
-    assert "正文C" in s2b
-    for gone in ("场记卡", "选项1", "小字提示", "备注"):
-        assert gone not in s2b, f"{gone} 未被整块删除"
-    # 样本3: 截断的 <thinking>（无闭合）——不得返回空串
-    s3 = clean_for_display("<thinking>只有开头的思考")
-    assert s3.strip(), "截断思维链清洗后为空"
-    # 样本4: 纯思维链无正文 —— 占位符兜底
-    s4 = clean_for_display("<think>全部都是思考</think>")
-    assert s4.strip(), "纯思维链清洗后为空"
-    # 样本5: html 面板删除
-    s5 = clean_for_display("```html\n<!DOCTYPE html><html>x</html>\n```\n正文D")
-    assert "DOCTYPE" not in s5 and "正文D" in s5
-    # 样本6: SUOT / Interleaving 整块删除
-    s6 = clean_for_display("<SUOT>一大段HTML选项</SUOT><Interleaving>\n\n正文第三段")
-    assert "HTML选项" not in s6 and "正文第三段" in s6
+class TestCleanerAndEdgeCases(unittest.TestCase):
+    """4. Tag cleaning, <game>/<Interleaving> handling, truncation fallback, history denoising."""
 
+    def test_strip_all_non_body_tags_and_unwrap_game(self) -> None:
+        raw = (
+            "<thinking>step 1</thinking>"
+            "<think>step 2</think>"
+            "<think_nya>nya thought</think_nya>"
+            "<report_nya>status report</report_nya>"
+            "<Reference_Example>example</Reference_Example>"
+            "<game>这是真正要发到 QQ 的正文内容。</game>"
+            "<disclaimer>This is fictional.</disclaimer>"
+            "<summary>round summary</summary>"
+            "<options>1. A 2. B</options>"
+            "<comment>author note</comment>"
+            "<small>tiny footer</small>"
+            "<SUOT>internal marker</SUOT>"
+        )
+        cleaned = clean_response(raw)
+        self.assertEqual(cleaned, "这是真正要发到 QQ 的正文内容。")
 
-# ======================================================================
-def main():
-    tests = [
-        test_macro_expansion_kemini,
-        test_all_presets_compile,
-        test_builtin_presets_loadable,
-        test_ny_prompt_order_fallback,
-        test_non_destructive,
-        test_hash_guard_idempotent,
-        test_history_prompt_regex_applied,
-        test_guard_and_tools_policy,
-        test_display_cleaning,
-    ]
-    failed = 0
-    for t in tests:
-        try:
-            t()
-            print(f"✅ {t.__name__}")
-        except AssertionError as e:
-            failed += 1
-            print(f"❌ {t.__name__}: {e}")
-        except Exception as e:
-            failed += 1
-            print(f"💥 {t.__name__}: {type(e).__name__}: {e}")
-    print(f"\n{len(tests) - failed}/{len(tests)} 通过")
-    return 1 if failed else 0
+    def test_interleaving_tag_preserves_interleaved_prose_and_strips_thoughts(self) -> None:
+        # Mode A: Interleaved thinking + story prose inside <Interleaving>
+        raw_interleaved = (
+            "<Interleaving>"
+            "<thinking>plan paragraph 1</thinking>\n"
+            "第一段剧情正文。\n"
+            "<thinking>plan paragraph 2</thinking>\n"
+            "第二段剧情正文。"
+            "</Interleaving>"
+        )
+        cleaned_a = clean_response(raw_interleaved)
+        self.assertIn("第一段剧情正文。", cleaned_a)
+        self.assertIn("第二段剧情正文。", cleaned_a)
+        self.assertNotIn("plan paragraph", cleaned_a)
+        self.assertNotIn("<Interleaving>", cleaned_a)
+
+        # Mode B: Pure non-body <Interleaving> block outside body text
+        raw_block = "<Interleaving>纯内部推理草稿</Interleaving>\n正式回复内容。"
+        cleaned_b = clean_response(raw_block)
+        self.assertEqual(cleaned_b, "正式回复内容。")
+
+    def test_truncated_thinking_only_returns_non_empty_fallback(self) -> None:
+        # Extreme truncation: unclosed <thinking> with zero body text
+        truncated_unclosed = "<thinking>我来构思一下接下来的剧情发展，但是输出在这里被截断了..."
+        cleaned_1 = clean_response(truncated_unclosed)
+        self.assertEqual(cleaned_1, DEFAULT_EMPTY_FALLBACK)
+        self.assertTrue(len(cleaned_1) > 0)
+
+        # Closed thinking-only block with zero body text
+        thinking_only = "<think_nya>只输出了思考没有正文</think_nya>"
+        cleaned_2 = clean_response(thinking_only, fallback_text="[自定义兜底]")
+        self.assertEqual(cleaned_2, "[自定义兜底]")
+
+    def test_denoise_contexts_never_mutates_input(self) -> None:
+        original = [
+            {"role": "user", "content": "<thinking>用户自己打的标签保留</thinking>"},
+            {
+                "role": "assistant",
+                "content": "<think_nya>猫猫思考</think_nya><game>正文A</game><options>选项</options>",
+            },
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "text", "text": "<thinking>多模态思考</thinking>多模态正文"},
+                    {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
+                ],
+            },
+        ]
+        before = copy.deepcopy(original)
+        denoised = denoise_contexts(original)
+
+        # Original must be completely untouched.
+        self.assertEqual(original, before)
+        self.assertIsNot(denoised, original)
+        self.assertIsNot(denoised[1], original[1])
+
+        # User message preserved; assistant messages cleaned.
+        self.assertEqual(denoised[0]["content"], original[0]["content"])
+        self.assertEqual(denoised[1]["content"], "正文A")
+        self.assertEqual(denoised[2]["content"][0]["text"], "多模态正文")
+        self.assertEqual(denoised[2]["content"][1]["type"], "image_url")
 
 
 if __name__ == "__main__":
-    argv = sys.argv[1:]
-    if "--presets-dir" in argv:
-        PRESETS_DIR = os.path.abspath(argv[argv.index("--presets-dir") + 1])
-        globals()["PRESETS_DIR"] = PRESETS_DIR
-    sys.exit(main())
+    unittest.main()
